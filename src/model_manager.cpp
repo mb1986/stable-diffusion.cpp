@@ -9,6 +9,7 @@
 
 #include "core/ggml_extend_backend.h"
 #include "core/util.h"
+#include "ggml-backend-impl.h"
 #include "model/adapter/lora.hpp"
 
 static size_t aligned_offset(const void* buffer, size_t offset, size_t alignment) {
@@ -908,6 +909,25 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
 
         auto alloc_chunk = [&](const std::vector<TensorState*>& chunk, size_t chunk_size) -> bool {
             if (chunk.empty() || chunk_size == 0) {
+                return true;
+            }
+
+            if (ggml_backend_buft_is_meta(params_buft)) {
+                std::vector<ggml_tensor*> tensors;
+                tensors.reserve(chunk.size());
+                for (TensorState* state : chunk) {
+                    tensors.push_back(state->tensor);
+                }
+                ggml_backend_buffer_t buffer =
+                    ggml_backend_buft_alloc_buffer_n(params_buft, tensors.data(), (int)tensors.size());
+                ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+                auto block              = std::make_unique<ParamsStorageBlock>();
+                block->buffer           = buffer;
+                block->states           = chunk;
+                ParamsStorageBlock* raw = block.get();
+                params_storage_blocks_.push_back(std::move(block));
+                created_storage_blocks.push_back(raw);
                 return true;
             }
 

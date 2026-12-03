@@ -153,7 +153,11 @@ ggml_tensor* ggml_ext_modulate(GGMLRunnerContext* runner_ctx,
         (sd_backend_is_cpu(runner_ctx->backend) || sd_backend_is(runner_ctx->backend, "CUDA") ||
          sd_backend_is(runner_ctx->backend, "ROCm") || sd_backend_is(runner_ctx->backend, "MUSA") || sd_backend_is(runner_ctx->backend, "Vulkan"))) {
         ggml_tensor* inputs[] = {x, scale, shift};
-        return ggml_ext_op_create(runner_ctx->ggml_ctx, sd_ggml_modulate_op(), inputs, shift ? 3 : 2, nullptr);
+        auto out              = ggml_ext_op_create(runner_ctx->ggml_ctx, sd_ggml_modulate_op(), inputs, shift ? 3 : 2, nullptr);
+        // A backend without the fused kernel takes the separate nodes below.
+        if (out && ggml_backend_supports_op(runner_ctx->backend, out)) {
+            return out;
+        }
     }
 #endif
     // Preserve separate multiply/add nodes for rounding and backend fusion matching.

@@ -1,5 +1,7 @@
 #include "diffusion_engine.h"
 
+#include "ggml-backend-impl.h"
+
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
@@ -1695,6 +1697,20 @@ std::vector<std::shared_ptr<LoraModel>> StableDiffusionGGML::load_runtime_loras_
             }
             continue;
         }
+        ggml_backend_t module_backend = backend_for(module);
+        if (module_backend != nullptr && ggml_backend_is_meta(module_backend)) {
+            auto unsupported = std::find_if(lora->lora_tensors.begin(), lora->lora_tensors.end(), [](const auto& entry) {
+                return !sd_tensor_split_supports_lora_tensor(entry.first);
+            });
+            if (unsupported != lora->lora_tensors.end()) {
+                LOG_ERROR("tensor split supports plain LoRAs only (lora_up/lora_down, not on fused gate_up); "
+                          "'%s' has '%s', use a single-GPU entry",
+                          lora_spec.path.c_str(),
+                          unsupported->first.c_str());
+                success = false;
+                continue;
+            }
+        }
         if (lora->lora_tensors.empty()) {
             continue;
         }
@@ -1833,6 +1849,13 @@ bool StableDiffusionGGML::apply_loras(const sd_lora_t* loras, uint32_t lora_coun
 
     for (auto& extension : generation_extensions) {
         extension->collect_loras(all_loras);
+    }
+
+    ggml_backend_t diffusion_backend = backend_for(SDBackendModule::DIFFUSION);
+    if (!all_loras.empty() && apply_lora_immediately && diffusion_backend != nullptr &&
+        ggml_backend_is_meta(diffusion_backend)) {
+        LOG_ERROR("tensor split applies LoRAs at runtime only; merging them into split weights is not supported");
+        return false;
     }
 
     int64_t t0 = ggml_time_ms();

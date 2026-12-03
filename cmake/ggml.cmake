@@ -21,6 +21,8 @@ if(SD_USE_UPSTREAM_GGML)
     endif()
     target_include_directories(${SD_LIB} PRIVATE "${sd_ggml_private_include}")
     set_property(TARGET ${SD_LIB} PROPERTY SD_GGML_PRIVATE_INCLUDE_DIR "${sd_ggml_private_include}")
+else()
+    target_include_directories(${SD_LIB} PRIVATE "${SD_GGML_SOURCE_DIR}/src")
 endif()
 
 if(SD_USE_UPSTREAM_GGML)

@@ -2,6 +2,7 @@
 #define __SD_MODEL_DIFFUSION_QWEN_IMAGE_2_1_H__
 
 #include "core/pe_cache.h"
+#include "ggml-backend-impl.h"
 #include "model/diffusion/qwen_image.hpp"
 
 namespace Qwen {
@@ -426,6 +427,10 @@ namespace Qwen {
                         prefix_cache_type = type;
                     }
                 }
+            }
+            if (backend != nullptr && ggml_backend_is_meta(backend) && prefix_cache_enabled) {
+                LOG_INFO("qwen_image_2_1: prefix cache disabled with tensor split");
+                prefix_cache_enabled = false;
             }
             model.init(params_ctx, weights, prefix);
         }

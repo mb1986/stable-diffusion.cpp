@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cinttypes>
 #include <cstdlib>
 #include <mutex>
+#include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -21,6 +23,7 @@
 
 #include "core/ggml_compat.h"
 #include "core/util.h"
+#include "ggml-backend-impl.h"
 #include "stable-diffusion.h"
 
 static std::string trim_copy(const std::string& value) {
@@ -416,6 +419,21 @@ static bool backend_name_exists(const std::string& name) {
     return !sd_backend_resolve_name(name).empty();
 }
 
+static ggml_backend_dev_t resolve_named_device(const std::string& name) {
+    ggml_backend_load_all_once();
+    if (ggml_backend_dev_t dev = resolve_device_by_name(name)) {
+        return dev;
+    }
+    if (ggml_backend_dev_t dev = resolve_first_device_by_registry_name(name)) {
+        return dev;
+    }
+    std::string resolved = sd_backend_resolve_name(name);
+    if (ggml_backend_dev_t dev = resolve_device_by_name(resolved)) {
+        return dev;
+    }
+    return resolve_first_device_by_registry_name(resolved);
+}
+
 static ggml_backend_t init_named_backend(const std::string& name) {
     ggml_backend_load_all_once();
     LOG_VERBOSE("Initializing backend: %s", name.c_str());
@@ -423,20 +441,11 @@ static ggml_backend_t init_named_backend(const std::string& name) {
         return ggml_backend_init_best();
     }
 
-    if (ggml_backend_dev_t dev = resolve_device_by_name(name)) {
-        return ggml_backend_dev_init(dev, nullptr);
-    }
-    if (ggml_backend_dev_t dev = resolve_first_device_by_registry_name(name)) {
+    if (ggml_backend_dev_t dev = resolve_named_device(name)) {
         return ggml_backend_dev_init(dev, nullptr);
     }
 
     std::string resolved = sd_backend_resolve_name(name);
-    if (ggml_backend_dev_t dev = resolve_device_by_name(resolved)) {
-        return ggml_backend_dev_init(dev, nullptr);
-    }
-    if (ggml_backend_dev_t dev = resolve_first_device_by_registry_name(resolved)) {
-        return ggml_backend_dev_init(dev, nullptr);
-    }
     if (resolved.empty()) {
         return nullptr;
     }
@@ -613,6 +622,12 @@ bool sd_backend_cpu_set_n_threads(ggml_backend_t backend, int n_threads) {
 }
 
 void sd_backend_set_buffer_cache_enabled(ggml_backend_t backend, bool enabled) {
+    if (backend != nullptr && ggml_backend_is_meta(backend)) {
+        for (size_t i = 0; i < ggml_backend_meta_n_backends(backend); i++) {
+            sd_backend_set_buffer_cache_enabled(ggml_backend_meta_simple_backend(backend, i), enabled);
+        }
+        return;
+    }
     auto dev = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
     if (dev == nullptr) {
         return;
@@ -626,6 +641,12 @@ void sd_backend_set_buffer_cache_enabled(ggml_backend_t backend, bool enabled) {
 }
 
 void sd_backend_clear_buffer_cache(ggml_backend_t backend) {
+    if (backend != nullptr && ggml_backend_is_meta(backend)) {
+        for (size_t i = 0; i < ggml_backend_meta_n_backends(backend); i++) {
+            sd_backend_clear_buffer_cache(ggml_backend_meta_simple_backend(backend, i));
+        }
+        return;
+    }
     auto dev = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
     if (dev == nullptr) {
         return;
@@ -937,11 +958,21 @@ static std::string primary_device_name(const std::string& value) {
 }
 
 ggml_backend_t SDBackendManager::runtime_backend(SDBackendModule module) {
+    if (uses_tensor_parallel(module)) {
+        return init_tensor_parallel_backend(runtime_assignment_.get(module));
+    }
     return init_cached_backend(primary_device_name(runtime_assignment_.get(module)));
 }
 
 std::vector<ggml_backend_t> SDBackendManager::runtime_backends(SDBackendModule module) {
     std::vector<ggml_backend_t> backends;
+    if (uses_tensor_parallel(module)) {
+        ggml_backend_t backend = runtime_backend(module);
+        if (backend != nullptr) {
+            backends.push_back(backend);
+        }
+        return backends;
+    }
     for (const std::string& name : split_device_list(runtime_assignment_.get(module))) {
         ggml_backend_t backend = init_cached_backend(name);
         if (backend == nullptr) {
@@ -1027,8 +1058,180 @@ bool SDBackendManager::init(const char* backend_spec,
 }
 
 SDSplitMode SDBackendManager::split_mode(SDBackendModule module) const {
-    return lower_copy(trim_copy(split_mode_assignment_.get(module))) == "row" ? SDSplitMode::ROW
-                                                                              : SDSplitMode::LAYER;
+    const std::string mode = lower_copy(trim_copy(split_mode_assignment_.get(module)));
+    if (mode == "row") {
+        return SDSplitMode::ROW;
+    }
+    if (mode == "tensor") {
+        return SDSplitMode::TENSOR;
+    }
+    return SDSplitMode::LAYER;
+}
+
+bool SDBackendManager::uses_tensor_parallel(SDBackendModule module) const {
+    return split_mode(module) == SDSplitMode::TENSOR &&
+           split_device_list(runtime_assignment_.get(module)).size() > 1;
+}
+
+struct SDTensorSplitRule {
+    std::regex pattern;
+    int axis;
+    // Width of one indivisible slice. Paired tensors (column- and row-parallel halves of a layer, query and
+    // key/value projections) get the same number of units per device because boundaries are counted in units.
+    int64_t unit;
+    // Fused tensors made of `segments` equal parts that are each split on their own (gate_up).
+    uint32_t segments;
+};
+
+// Megatron-style split of the transformer blocks: the projections into attention and the MLP are split by output
+// columns, the projections out of them by input rows, so each block needs one allreduce after attention and one
+// after the MLP. Everything else is mirrored on every device. Every ggml quant block size divides 256, so units
+// that are multiples of 256 keep row-parallel slices on whole quant blocks.
+static const std::vector<SDTensorSplitRule>& sd_tensor_split_rules() {
+    static const std::vector<SDTensorSplitRule> rules = {
+        // Qwen Image 2.1: 32 heads of 128, two heads per unit.
+        {std::regex(R"(diffusion_model\.transformer_blocks\.\d+\.attn\.to_(q|k|v)\.weight$)"), 1, 256, 1},
+        {std::regex(R"(diffusion_model\.transformer_blocks\.\d+\.attn\.to_(q|k|v)\.bias$)"), 0, 256, 1},
+        {std::regex(R"(diffusion_model\.transformer_blocks\.\d+\.img_mlp\.gate_up\.weight$)"), 1, 256, 2},
+        {std::regex(R"(diffusion_model\.transformer_blocks\.\d+\.img_mlp\.gate_up\.bias$)"), 0, 256, 2},
+        {std::regex(R"(diffusion_model\.transformer_blocks\.\d+\.img_mlp\.(proj|gate_layer)\.weight$)"), 1, 256, 1},
+        {std::regex(R"(diffusion_model\.transformer_blocks\.\d+\.img_mlp\.(proj|gate_layer)\.bias$)"), 0, 256, 1},
+        {std::regex(R"(diffusion_model\.transformer_blocks\.\d+\.(attn\.to_out\.0|img_mlp\.out)\.weight$)"), 0, 256, 1},
+        // Krea 2: 48 query heads of 128 in 12 groups sharing one key/value head, so a unit is one group: four query
+        // heads (and the per-channel attention gate) against one key/value head.
+        {std::regex(R"(diffusion_model\.blocks\.\d+\.attn\.(wq|gate)\.weight$)"), 1, 512, 1},
+        {std::regex(R"(diffusion_model\.blocks\.\d+\.attn\.(wk|wv)\.weight$)"), 1, 128, 1},
+        {std::regex(R"(diffusion_model\.blocks\.\d+\.attn\.wo\.weight$)"), 0, 512, 1},
+        {std::regex(R"(diffusion_model\.blocks\.\d+\.mlp\.(gate|up)\.weight$)"), 1, 256, 1},
+        {std::regex(R"(diffusion_model\.blocks\.\d+\.mlp\.down\.weight$)"), 0, 256, 1},
+        // MiniMax-H3: 56 heads of 128 with their own key/value heads, two heads per unit; qkv_proj fuses query, key
+        // and value, fc1 fuses gate and up. The token refiner stays mirrored.
+        {std::regex(R"(diffusion_model\.blocks\.\d+\.attn\.qkv_proj\.weight$)"), 1, 256, 3},
+        {std::regex(R"(diffusion_model\.blocks\.\d+\.attn\.out_proj\.weight$)"), 0, 256, 1},
+        {std::regex(R"(diffusion_model\.blocks\.\d+\.mlp\.fc1\.weight$)"), 1, 256, 2},
+        {std::regex(R"(diffusion_model\.blocks\.\d+\.mlp\.fc2\.weight$)"), 0, 256, 1},
+        // FLUX.3: 24 heads of 128 with their own key/value heads, two heads per unit, in every per-mode and joint
+        // block; mlp_in fuses gate and up.
+        {std::regex(R"(diffusion_model\.(content_mode_blocks\.image(_cond)?|txt_mode_blocks|single_blocks)\.\d+\.(q|k|v)_proj\.weight$)"), 1, 256, 1},
+        {std::regex(R"(diffusion_model\.(content_mode_blocks\.image(_cond)?|txt_mode_blocks|single_blocks)\.\d+\.mlp_in\.weight$)"), 1, 256, 2},
+        {std::regex(R"(diffusion_model\.(content_mode_blocks\.image(_cond)?|txt_mode_blocks|single_blocks)\.\d+\.(attn_out|mlp_out)\.weight$)"), 0, 256, 1},
+        // MOSS-Image: 24 heads of 128 with their own key/value heads, two heads per unit; qkv fuses query, key and
+        // value, ffn_up_gate fuses up and gate. The text refiner blocks stay mirrored.
+        {std::regex(R"(diffusion_model\.layers\.\d+\.proj\.qkv\.weight$)"), 1, 256, 3},
+        {std::regex(R"(diffusion_model\.layers\.\d+\.proj\.ffn_up_gate\.weight$)"), 1, 256, 2},
+        {std::regex(R"(diffusion_model\.layers\.\d+\.proj\.(o|ffn_down)\.weight$)"), 0, 256, 1},
+        // Z-Image: 30 heads of 128 with their own key/value heads, two heads per unit; qkv fuses query, key and
+        // value, w1 and w3 are the gate and up halves of the SwiGLU. The noise and context refiner blocks stay
+        // mirrored.
+        {std::regex(R"(diffusion_model\.layers\.\d+\.attention\.qkv\.weight$)"), 1, 256, 3},
+        {std::regex(R"(diffusion_model\.layers\.\d+\.feed_forward\.w(1|3)\.weight$)"), 1, 256, 1},
+        {std::regex(R"(diffusion_model\.layers\.\d+\.(attention\.out|feed_forward\.w2)\.weight$)"), 0, 256, 1},
+        // Fibo 2.0: 28 heads of 128 with their own key/value heads, two heads per unit; qkv fuses query, key and
+        // value, w13 fuses gate and up. Its qkv and w2 already match the Z-Image rules above. The noise refiner,
+        // the Perceiver and the cross-attention of the injection blocks stay mirrored.
+        {std::regex(R"(diffusion_model\.layers\.\d+\.feed_forward\.w13\.weight$)"), 1, 256, 2},
+        {std::regex(R"(diffusion_model\.layers\.\d+\.attention\.to_out\.0\.weight$)"), 0, 256, 1},
+        {std::regex(R"(diffusion_model\.layers\.\d+\.attention\.to_(q|k|v)\.weight$)"), 1, 256, 1},
+        // Runtime LoRAs, out = W x + up(down(x)): for a column-parallel W, lora_up is split like W and lora_down is
+        // mirrored; for a row-parallel W, lora_down is split like W (down(x) becomes a partial sum the meta backend
+        // reduces) and lora_up is mirrored.
+        {std::regex(R"(diffusion_model\.transformer_blocks\.\d+\.attn\.to_(q|k|v)\.weight\.lora_up$)"), 1, 256, 1},
+        {std::regex(R"(diffusion_model\.transformer_blocks\.\d+\.img_mlp\.(proj|gate_layer)\.weight\.lora_up$)"), 1, 256, 1},
+        {std::regex(R"(diffusion_model\.transformer_blocks\.\d+\.(attn\.to_out\.0|img_mlp\.out)\.weight\.lora_down$)"), 0, 256, 1},
+        {std::regex(R"(diffusion_model\.blocks\.\d+\.attn\.(wq|gate)\.weight\.lora_up$)"), 1, 512, 1},
+        {std::regex(R"(diffusion_model\.blocks\.\d+\.attn\.(wk|wv)\.weight\.lora_up$)"), 1, 128, 1},
+        {std::regex(R"(diffusion_model\.blocks\.\d+\.attn\.wo\.weight\.lora_down$)"), 0, 512, 1},
+        {std::regex(R"(diffusion_model\.blocks\.\d+\.mlp\.(gate|up)\.weight\.lora_up$)"), 1, 256, 1},
+        {std::regex(R"(diffusion_model\.blocks\.\d+\.mlp\.down\.weight\.lora_down$)"), 0, 256, 1},
+    };
+    return rules;
+}
+
+bool sd_tensor_split_supports_lora_tensor(const std::string& name) {
+    static const std::regex plain(R"(\.(lora_up|lora_down|alpha|scale)$)");
+    static const std::regex fused_part(R"(\.weight\.\d+\.(lora_up|lora_down|alpha|scale)$)");
+    static const std::regex fused_gate_up(R"(\.gate_up\.weight\.)");
+    return std::regex_search(name, plain) && !std::regex_search(name, fused_part) &&
+           !std::regex_search(name, fused_gate_up);
+}
+
+static ggml_backend_meta_split_state sd_tensor_parallel_split_state(const ggml_tensor* tensor, void* userdata) {
+    const size_t n_devices = *static_cast<const size_t*>(userdata);
+
+    ggml_backend_meta_split_state state;
+    memset(&state, 0, sizeof(state));
+    state.axis       = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+    state.nr[0]      = 1;
+    state.n_segments = 1;
+
+    const std::string name = ggml_get_name(tensor);
+    for (const SDTensorSplitRule& rule : sd_tensor_split_rules()) {
+        if (!std::regex_search(name, rule.pattern)) {
+            continue;
+        }
+        const int64_t ne_segment = tensor->ne[rule.axis] / rule.segments;
+        if (tensor->ne[rule.axis] % rule.segments != 0 || ne_segment % rule.unit != 0) {
+            GGML_ABORT("tensor split: %s has %" PRId64 " elements on axis %d, not a multiple of %u x %" PRId64,
+                       name.c_str(), tensor->ne[rule.axis], rule.axis, rule.segments, rule.unit);
+        }
+        const int64_t units = ne_segment / rule.unit;
+
+        state.axis  = static_cast<ggml_backend_meta_split_axis>(rule.axis);
+        int64_t low = 0;
+        for (size_t j = 0; j < n_devices; j++) {
+            const int64_t high = units * static_cast<int64_t>(j + 1) / static_cast<int64_t>(n_devices);
+            state.ne[j]        = (high - low) * rule.unit;
+            low                = high;
+        }
+        state.nr[0] = rule.segments;
+        return state;
+    }
+    return state;
+}
+
+ggml_backend_t SDBackendManager::init_tensor_parallel_backend(const std::string& device_list) {
+    std::vector<std::string> names = split_device_list(device_list);
+    std::string key                = "tp:";
+    for (const std::string& name : names) {
+        key += lower_copy(sd_backend_resolve_name(name)) + "&";
+    }
+    auto it = backends_.find(key);
+    if (it != backends_.end()) {
+        return it->second.get();
+    }
+
+    std::vector<ggml_backend_dev_t> devs;
+    for (const std::string& name : names) {
+        ggml_backend_dev_t dev = resolve_named_device(name);
+        if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            LOG_ERROR("tensor split needs GPU devices, '%s' is not one", name.c_str());
+            return nullptr;
+        }
+        if (std::find(devs.begin(), devs.end(), dev) != devs.end()) {
+            LOG_ERROR("tensor split device '%s' is listed twice", name.c_str());
+            return nullptr;
+        }
+        devs.push_back(dev);
+    }
+    if (devs.size() > GGML_BACKEND_META_MAX_DEVICES) {
+        LOG_ERROR("tensor split supports at most %d devices", GGML_BACKEND_META_MAX_DEVICES);
+        return nullptr;
+    }
+
+    // ggml keeps meta devices for the lifetime of the process, keyed by this pointer.
+    static size_t n_devices_storage[GGML_BACKEND_META_MAX_DEVICES + 1];
+    n_devices_storage[devs.size()] = devs.size();
+
+    ggml_backend_dev_t meta_dev = ggml_backend_meta_device(
+        devs.data(), devs.size(), sd_tensor_parallel_split_state, &n_devices_storage[devs.size()]);
+    ggml_backend_t backend = ggml_backend_dev_init(meta_dev, nullptr);
+    if (backend == nullptr) {
+        LOG_ERROR("failed to initialize tensor split backend for '%s'", device_list.c_str());
+        return nullptr;
+    }
+    LOG_INFO("tensor split backend %s", ggml_backend_dev_name(meta_dev));
+    backends_.emplace(key, SDBackendHandle(backend));
+    return backend;
 }
 
 ggml_backend_buffer_type_t SDBackendManager::split_buffer_type(ggml_backend_t backend,
@@ -1121,11 +1324,11 @@ bool SDBackendManager::validate(std::string* error) const {
     };
     auto validate_split_mode_name = [&](const std::string& name) -> bool {
         const std::string lower = lower_copy(trim_copy(name));
-        if (lower.empty() || lower == "layer" || lower == "row") {
+        if (lower.empty() || lower == "layer" || lower == "row" || lower == "tensor") {
             return true;
         }
         if (error != nullptr) {
-            *error = "invalid split mode '" + name + "' (expected layer or row)";
+            *error = "invalid split mode '" + name + "' (expected layer, row or tensor)";
         }
         return false;
     };

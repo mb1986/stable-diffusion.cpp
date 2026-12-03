@@ -43,6 +43,7 @@ using SDBackendHandle = std::unique_ptr<struct ggml_backend, SDBackendHandleDele
 enum class SDSplitMode {
     LAYER,
     ROW,
+    TENSOR,
 };
 
 class SDBackendManager {
@@ -83,10 +84,13 @@ public:
 private:
     bool validate(std::string* error) const;
     ggml_backend_t init_cached_backend(const std::string& name);
+    bool uses_tensor_parallel(SDBackendModule module) const;
+    ggml_backend_t init_tensor_parallel_backend(const std::string& device_list);
 };
 
 bool sd_backend_is(ggml_backend_t backend, const std::string& name);
 bool sd_backend_is_cpu(ggml_backend_t backend);
+bool sd_tensor_split_supports_lora_tensor(const std::string& name);
 bool sd_backend_supports_cuda_mma(ggml_backend_t backend);
 bool sd_backend_supports_hip_mma(ggml_backend_t backend);
 bool sd_backend_supports_conv_implicit_gemm(ggml_backend_t backend, bool conv3d);

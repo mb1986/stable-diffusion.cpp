@@ -1,5 +1,6 @@
 #include "model_builders.h"
 
+#include <cinttypes>
 #include <cmath>
 #include <cstring>
 #include <utility>
@@ -61,6 +62,160 @@ namespace sd::model_builders {
         const auto& weight_manager     = ctx.weight_manager;
         CoreRunners result;
         TokenizerConfig tokenizers(sd_ctx_params->tokenizer);
+        for (SDBackendModule module : {SDBackendModule::TE,
+                                       SDBackendModule::CLIP_VISION,
+                                       SDBackendModule::VAE,
+                                       SDBackendModule::CONTROL_NET,
+                                       SDBackendModule::PHOTOMAKER,
+                                       SDBackendModule::UPSCALER,
+                                       SDBackendModule::DETECTOR,
+                                       SDBackendModule::AUDIO_ENCODER}) {
+            if (ctx.backends.split_mode(module) == SDSplitMode::TENSOR) {
+                LOG_ERROR("tensor split is only implemented for the diffusion module, not %s",
+                          sd_backend_module_name(module));
+                return false;
+            }
+        }
+        if (ctx.backends.split_mode(SDBackendModule::DIFFUSION) == SDSplitMode::TENSOR) {
+            if (version != VERSION_QWEN_IMAGE_2_1 && !sd_version_is_krea2(version) &&
+                !sd_version_is_minimax_h3(version) && !sd_version_is_flux3(version) &&
+                version != VERSION_MOSS_IMAGE && !sd_version_is_z_image(version) && version != VERSION_FIBO2 &&
+                version != VERSION_MING_IMAGE) {
+                LOG_ERROR("tensor split is only implemented for the Qwen Image 2.1, Krea 2, MiniMax-H3, FLUX.3, "
+                          "MOSS-Image, Z-Image, Fibo 2.0 and Ming-Image diffusion models");
+                return false;
+            }
+            // Flash attention is resolved per module only after the runners are built, so the split models that
+            // need it must request it explicitly rather than leave it to the auto probe.
+            auto diffusion_flash_attn_on = [&]() {
+                const char* mode = sd_ctx_params->flash_attn_mode;
+                if (mode == nullptr || mode[0] == '\0') {
+                    return sd_ctx_params->flash_attn || sd_ctx_params->diffusion_flash_attn;
+                }
+                SDBackendAssignment assignment;
+                std::string error;
+                return sd_parse_flash_attention_assignment(mode, &assignment, &error) &&
+                       assignment.get(SDBackendModule::DIFFUSION) == "on";
+            };
+            if (sd_version_is_flux3(version)) {
+                int64_t head_dim = 0;
+                auto it          = tensor_storage_map.find("model.diffusion_model.single_blocks.0.norm.query_norm.scale");
+                if (it != tensor_storage_map.end()) {
+                    head_dim = it->second.ne[0];
+                }
+                if (head_dim != 128) {
+                    LOG_ERROR("tensor split for FLUX.3 assumes 128-wide heads, got %" PRId64, head_dim);
+                    return false;
+                }
+            }
+            if (version == VERSION_MOSS_IMAGE) {
+                int64_t head_dim = 0;
+                auto it          = tensor_storage_map.find("model.diffusion_model.layers.0.q_norm.weight");
+                if (it != tensor_storage_map.end()) {
+                    head_dim = it->second.ne[0];
+                }
+                if (head_dim != 128) {
+                    LOG_ERROR("tensor split for MOSS-Image assumes 128-wide heads, got %" PRId64, head_dim);
+                    return false;
+                }
+            }
+            if (sd_version_is_z_image(version)) {
+                int64_t head_dim = 0;
+                auto it          = tensor_storage_map.find("model.diffusion_model.layers.0.attention.q_norm.weight");
+                if (it != tensor_storage_map.end()) {
+                    head_dim = it->second.ne[0];
+                }
+                if (head_dim != 128) {
+                    LOG_ERROR("tensor split for Z-Image assumes 128-wide heads, got %" PRId64, head_dim);
+                    return false;
+                }
+            }
+            if (version == VERSION_MING_IMAGE) {
+                int64_t head_dim = 0;
+                auto it          = tensor_storage_map.find("model.diffusion_model.layers.0.attention.q_norm.weight");
+                if (it != tensor_storage_map.end()) {
+                    head_dim = it->second.ne[0];
+                }
+                if (head_dim != 128) {
+                    LOG_ERROR("tensor split for Ming-Image assumes 128-wide heads, got %" PRId64, head_dim);
+                    return false;
+                }
+            }
+            if (version == VERSION_FIBO2) {
+                int64_t head_dim = 0;
+                auto it          = tensor_storage_map.find("model.diffusion_model.layers.0.attention.norm_q.weight");
+                if (it == tensor_storage_map.end()) {
+                    it = tensor_storage_map.find("model.diffusion_model.layers.0.attention.q_norm.weight");
+                }
+                if (it != tensor_storage_map.end()) {
+                    head_dim = it->second.ne[0];
+                }
+                if (head_dim != 128) {
+                    LOG_ERROR("tensor split for Fibo 2.0 assumes 128-wide heads, got %" PRId64, head_dim);
+                    return false;
+                }
+                for (const auto& [name, storage] : tensor_storage_map) {
+                    if (starts_with(name, "model.diffusion_model.layers.") && ends_with(name, ".attention.to_q.weight")) {
+                        LOG_ERROR("tensor split for Fibo 2.0 needs fused qkv weights (the Comfy-Org repack), "
+                                  "'%s' is unfused",
+                                  name.c_str());
+                        return false;
+                    }
+                }
+            }
+            if (sd_version_is_minimax_h3(version)) {
+                if (!diffusion_flash_attn_on()) {
+                    LOG_ERROR("tensor split for MiniMax-H3 needs flash attention in the diffusion model "
+                              "(--flash-attn on or diffusion=on)");
+                    return false;
+                }
+                int64_t head_dim = 0;
+                auto it          = tensor_storage_map.find("model.diffusion_model.blocks.0.attn.q_norm.weight");
+                if (it != tensor_storage_map.end()) {
+                    head_dim = it->second.ne[0];
+                }
+                if (head_dim != 128) {
+                    LOG_ERROR("tensor split for MiniMax-H3 assumes 128-wide heads, got %" PRId64, head_dim);
+                    return false;
+                }
+            }
+            if (sd_version_is_krea2(version)) {
+                if (!diffusion_flash_attn_on()) {
+                    LOG_ERROR("tensor split for Krea 2 needs flash attention in the diffusion model "
+                              "(--flash-attn on or diffusion=on)");
+                    return false;
+                }
+                int64_t q_width  = 0;
+                int64_t kv_width = 0;
+                int64_t head_dim = 0;
+                for (const auto& [name, storage] : tensor_storage_map) {
+                    if (name == "model.diffusion_model.blocks.0.attn.wq.weight") {
+                        q_width = storage.ne[1];
+                    } else if (name == "model.diffusion_model.blocks.0.attn.wk.weight") {
+                        kv_width = storage.ne[1];
+                    } else if (name == "model.diffusion_model.blocks.0.attn.qknorm.qnorm.scale") {
+                        head_dim = storage.ne[0];
+                    }
+                }
+                if (head_dim != 128 || kv_width == 0 || q_width != 4 * kv_width) {
+                    LOG_ERROR("tensor split for Krea 2 assumes 128-wide heads and 4 query heads per key/value head, "
+                              "got head %" PRId64 ", query %" PRId64 ", key/value %" PRId64,
+                              head_dim, q_width, kv_width);
+                    return false;
+                }
+            }
+            if (!ctx.backends.params_backend_follows_runtime(SDBackendModule::DIFFUSION)) {
+                LOG_ERROR("tensor split keeps the diffusion weights on their GPUs; drop --params-backend for diffusion "
+                          "and use --auto-fit off");
+                return false;
+            }
+            for (const auto& [name, storage] : tensor_storage_map) {
+                if (starts_with(name, "model.diffusion_model.") && ends_with(name, ".weight_scale")) {
+                    LOG_ERROR("tensor split does not support scaled weights ('%s')", name.c_str());
+                    return false;
+                }
+            }
+        }
         if (!ensure_backend_pair(ctx.backends, SDBackendModule::TE) ||
             !ensure_backend_pair(ctx.backends, SDBackendModule::DIFFUSION)) {
             return false;

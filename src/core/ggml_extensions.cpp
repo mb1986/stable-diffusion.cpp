@@ -2,6 +2,7 @@
 
 #ifndef SD_USE_UPSTREAM_GGML
 #include "core/cpu/registration.h"
+#include "ggml-backend-impl.h"
 #include "ggml-ext.h"
 
 #include <algorithm>
@@ -482,6 +483,12 @@ bool sd_ggml_window_attn_describe(const ggml_tensor* node, SDWindowAttentionPara
 
 void sd_ggml_register_extensions(ggml_backend_t backend) {
     if (!backend) {
+        return;
+    }
+    if (ggml_backend_is_meta(backend)) {
+        for (size_t i = 0; i < ggml_backend_meta_n_backends(backend); i++) {
+            sd_ggml_register_extensions(ggml_backend_meta_simple_backend(backend, i));
+        }
         return;
     }
     auto device    = ggml_backend_get_device(backend);
