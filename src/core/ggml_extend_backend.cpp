@@ -1120,6 +1120,10 @@ static const std::vector<SDTensorSplitRule>& sd_tensor_split_rules() {
         {std::regex(R"(diffusion_model\.layers\.\d+\.proj\.qkv\.weight$)"), 1, 256, 3},
         {std::regex(R"(diffusion_model\.layers\.\d+\.proj\.ffn_up_gate\.weight$)"), 1, 256, 2},
         {std::regex(R"(diffusion_model\.layers\.\d+\.proj\.(o|ffn_down)\.weight$)"), 0, 256, 1},
+        // Its cached reference keys [head_dim, tokens, heads] and values [head_dim, heads, tokens], split by heads like
+        // the qkv they come from.
+        {std::regex(R"(^moss_image\.ref_kv\.[0-9a-f]+\.\d+\.k$)"), 2, 2, 1},
+        {std::regex(R"(^moss_image\.ref_kv\.[0-9a-f]+\.\d+\.v$)"), 1, 2, 1},
         // Z-Image: 30 heads of 128 with their own key/value heads, two heads per unit; qkv fuses query, key and
         // value, w1 and w3 are the gate and up halves of the SwiGLU. The noise and context refiner blocks stay
         // mirrored.
