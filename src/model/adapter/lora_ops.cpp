@@ -102,6 +102,15 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
     ggml_tensor* hb;
 
     if (!is_conv) {
+        // Linear inputs may carry extra batch dims (e.g. [q, tokens, layers]); fold them into one and restore at the end.
+        const int64_t h_ne1 = h->ne[1];
+        const int64_t h_ne2 = h->ne[2];
+        const int64_t h_ne3 = h->ne[3];
+        if (!ggml_is_contiguous(h)) {
+            h = ggml_cont(ctx, h);
+        }
+        h = ggml_reshape_2d(ctx, h, h->ne[0], ggml_nrows(h));
+
         int batch          = (int)h->ne[1];
         int merge_batch_uq = batch;
         int merge_batch_vp = batch;
@@ -155,6 +164,7 @@ ggml_tensor* ggml_ext_lokr_forward(GGMLRunnerContext* runner_ctx,
 
         ggml_tensor* hc  = ggml_transpose(ctx, hc_t);
         ggml_tensor* out = ggml_reshape_2d(ctx, ggml_cont(ctx, hc), up * vp, batch);
+        out              = ggml_reshape_4d(ctx, out, up * vp, h_ne1, h_ne2, h_ne3);
         return ggml_ext_scale(runner_ctx, out, scale);
     } else {
         int batch = (int)h->ne[3];
