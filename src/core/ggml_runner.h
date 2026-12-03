@@ -229,6 +229,10 @@ protected:
         return !execution_session_.cache().empty();
     }
 
+    void release_compute_workspace() {
+        execution_engine_->discard_graph(execution_session_);
+    }
+
 public:
     bool runner_start();
 

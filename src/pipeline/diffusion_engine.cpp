@@ -37,6 +37,7 @@
 #include "conditioning/conditioner.hpp"
 #include "conditioning/conditioning_cache.h"
 #include "model/vae/minimax_h3_vae.hpp"
+#include "model/vae/wan_vae.hpp"
 #include "core/backend_fit.h"
 #include "extensions/generation_extension.h"
 #include "model/adapter/ip_adapter.hpp"
@@ -3073,13 +3074,16 @@ sd::Tensor<float> StableDiffusionGGML::decode_first_stage(const sd::Tensor<float
     auto latents                      = first_stage_model->diffusion_to_vae_latents(image_latents);
     auto tiling_params                = first_stage_model->resolve_tiling_params(vae_tiling_params);
 
-    // MiniMax-H3 decodes video in independent temporal chunks; spread them over the other devices of a
-    // tensor-split diffusion model. Not for a split VAE, which would share the devices it computes on.
-    if (auto h3_vae = std::dynamic_pointer_cast<MiniMaxH3VAE::MiniMaxH3VideoVAERunner>(first_stage_model)) {
+    // MiniMax-H3 decodes video in independent temporal chunks, the Wan VAE large images in bands of rows; spread
+    // them over the other devices of a tensor-split diffusion model. Not for a split VAE, which would share the
+    // devices it computes on.
+    auto h3_vae  = std::dynamic_pointer_cast<MiniMaxH3VAE::MiniMaxH3VideoVAERunner>(first_stage_model);
+    auto wan_vae = std::dynamic_pointer_cast<WAN::WanVAERunner>(first_stage_model);
+    if (h3_vae || wan_vae) {
         ggml_backend_t diffusion_backend = backend_for(SDBackendModule::DIFFUSION);
         ggml_backend_t vae_backend       = backend_for(SDBackendModule::VAE);
         std::vector<ggml_backend_t> devices;
-        if (decode_video && latents.dim() == 5 && latents.shape()[2] > 1 &&
+        if ((wan_vae || (decode_video && latents.dim() == 5 && latents.shape()[2] > 1)) &&
             model_manager != nullptr && diffusion_backend != nullptr && vae_backend != nullptr &&
             ggml_backend_is_meta(diffusion_backend) && !ggml_backend_is_meta(vae_backend)) {
             for (size_t i = 0; i < ggml_backend_meta_n_backends(diffusion_backend); ++i) {
@@ -3090,7 +3094,11 @@ sd::Tensor<float> StableDiffusionGGML::decode_first_stage(const sd::Tensor<float
             }
         }
         auto loader = devices.empty() ? nullptr : std::make_shared<ModelLoader>(model_manager->loader());
-        h3_vae->set_decode_devices(std::move(devices), std::move(loader));
+        if (h3_vae) {
+            h3_vae->set_decode_devices(std::move(devices), std::move(loader));
+        } else {
+            wan_vae->set_decode_devices(std::move(devices), std::move(loader));
+        }
     }
 
     const bool prefer_temporal_tiling = decode_video && latents.dim() == 5 && latents.shape()[2] > 1 &&

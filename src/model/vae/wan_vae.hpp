@@ -1,11 +1,17 @@
 #ifndef __SD_MODEL_VAE_WAN_VAE_HPP__
 #define __SD_MODEL_VAE_WAN_VAE_HPP__
 
+#include <algorithm>
+#include <atomic>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <set>
+#include <thread>
 #include <utility>
 #include "core/ggml_extend_backend.h"
 #include "core/ggml_tensor_utils.h"
+#include "ggml-alloc.h"
 
 #include "model/common/block.hpp"
 #include "model/vae/vae.hpp"
@@ -14,6 +20,8 @@
 namespace WAN {
 
     constexpr int CACHE_T = 2;
+
+    inline int64_t attention_chunk_elements = int64_t(1) << 28;
 
     class CausalConv3d : public GGMLBlock {
     protected:
@@ -636,8 +644,24 @@ namespace WAN {
             auto v = qkv_vec[2];
             v      = ggml_reshape_3d(ctx->ggml_ctx, v, h * w, c, n);  // [t, c, h * w]
 
-            v = ggml_cont(ctx->ggml_ctx, ggml_ext_torch_permute(ctx, v, 1, 0, 2, 3));              // [t, h * w, c]
-            x = ggml_ext_attention_ext(ctx, q, k, v, 1, nullptr, false, ctx->flash_attn_enabled);  // [t, h * w, c]
+            v = ggml_cont(ctx->ggml_ctx, ggml_ext_torch_permute(ctx, v, 1, 0, 2, 3));  // [t, h * w, c]
+
+            // One head over the whole frame: without flash attention the scores of a 2048x2048 Wan 2.1 image
+            // alone take 16 GiB, so large frames attend in query chunks.
+            const int64_t tokens = h * w;
+            const int64_t chunk  = std::max<int64_t>((tokens + 63) / 64, attention_chunk_elements / (tokens * n));
+            if (chunk >= tokens) {
+                x = ggml_ext_attention_ext(ctx, q, k, v, 1, nullptr, false, ctx->flash_attn_enabled);  // [t, h * w, c]
+            } else {
+                x = nullptr;
+                for (int64_t start = 0; start < tokens; start += chunk) {
+                    auto q_rows = ggml_ext_cont(ctx,
+                                                ggml_view_3d(ctx->ggml_ctx, q, c, std::min(chunk, tokens - start), n,
+                                                             q->nb[1], q->nb[2], start * q->nb[1]));
+                    auto rows   = ggml_ext_attention_ext(ctx, q_rows, k, v, 1, nullptr, false, ctx->flash_attn_enabled);
+                    x           = x == nullptr ? rows : ggml_concat(ctx->ggml_ctx, x, rows, 1);
+                }
+            }
 
             x = ggml_ext_cont(ctx, ggml_permute(ctx->ggml_ctx, x, 1, 0, 2, 3));  // [t, c, h * w]
             x = ggml_reshape_4d(ctx->ggml_ctx, x, w, h, c, n);                   // [t, c, h, w]
@@ -933,14 +957,40 @@ namespace WAN {
                              std::vector<ggml_tensor*>& feat_cache,
                              int& feat_idx,
                              int chunk_idx) {
+            x = forward_mid(ctx, x, b, feat_cache, feat_idx);
+            return forward_up(ctx, x, b, feat_cache, feat_idx, chunk_idx);
+        }
+
+        int64_t mid_channels() const {
+            return dim * dim_mult[dim_mult.size() - 1];
+        }
+
+        // Latent rows forward_up reads above and below a row: one per 3x3 convolution, halved (rounded up) by
+        // each nearest 2x upsampling on the way back from the output.
+        int up_context_rows() const {
+            const int stages = static_cast<int>(dim_mult.size());
+            int rows         = 1;  // head.2
+            for (int i = stages - 1; i >= 0; i--) {
+                rows += 2 * (num_res_blocks + 1);
+                if (i > 0) {
+                    rows += 1;  // the convolution after upsampling into this stage
+                    rows = (rows + 1) / 2;
+                }
+            }
+            return rows;
+        }
+
+        ggml_tensor* forward_mid(GGMLRunnerContext* ctx,
+                                 ggml_tensor* x,
+                                 int64_t b,
+                                 std::vector<ggml_tensor*>& feat_cache,
+                                 int& feat_idx) {
             // x: [b*c, t, h, w]
             GGML_ASSERT(b == 1);
             auto conv1    = std::dynamic_pointer_cast<CausalConv3d>(blocks["conv1"]);
             auto middle_0 = std::dynamic_pointer_cast<ResidualBlock>(blocks["middle.0"]);
             auto middle_1 = std::dynamic_pointer_cast<AttentionBlock>(blocks["middle.1"]);
             auto middle_2 = std::dynamic_pointer_cast<ResidualBlock>(blocks["middle.2"]);
-            auto head_0   = std::dynamic_pointer_cast<RMS_norm>(blocks["head.0"]);
-            auto head_2   = std::dynamic_pointer_cast<CausalConv3d>(blocks["head.2"]);
 
             // conv1
             if (is_2D) {
@@ -970,6 +1020,18 @@ namespace WAN {
             x = middle_1->forward(ctx, x, b);
             x = middle_2->forward(ctx, x, b, feat_cache, feat_idx);
             // sd::ggml_graph_cut::mark_graph_cut(x, "wan_vae.decoder.mid", "x");
+            return x;
+        }
+
+        // Everything after the middle block is local in space, so a band of rows decodes on its own.
+        ggml_tensor* forward_up(GGMLRunnerContext* ctx,
+                                ggml_tensor* x,
+                                int64_t b,
+                                std::vector<ggml_tensor*>& feat_cache,
+                                int& feat_idx,
+                                int chunk_idx) {
+            auto head_0 = std::dynamic_pointer_cast<RMS_norm>(blocks["head.0"]);
+            auto head_2 = std::dynamic_pointer_cast<CausalConv3d>(blocks["head.2"]);
 
             // upsamples
             std::vector<int64_t> dims = {dim_mult[dim_mult.size() - 1] * dim};
@@ -1269,6 +1331,45 @@ namespace WAN {
             return out;
         }
 
+        // decode() of a single frame, split after the decoder's middle block.
+        ggml_tensor* decode_mid(GGMLRunnerContext* ctx, ggml_tensor* z, int64_t b = 1) {
+            GGML_ASSERT(b == 1 && z->ne[2] == 1);
+            clear_cache();
+
+            auto decoder = std::dynamic_pointer_cast<Decoder3d>(blocks["decoder"]);
+            auto conv2   = std::dynamic_pointer_cast<CausalConv3d>(blocks["conv2"]);
+
+            auto x = z;
+            if (is_2D) {
+                auto conv2 = std::dynamic_pointer_cast<Conv2dBut3d>(blocks["conv2"]);
+                x          = conv2->forward(ctx, z);
+            } else {
+                x = conv2->forward(ctx, z);
+            }
+            _conv_idx = 0;
+            x         = decoder->forward_mid(ctx, ggml_ext_slice(ctx, x, 2, 0, 1), b, _feat_map, _conv_idx);
+            clear_cache();
+            return x;
+        }
+
+        ggml_tensor* decode_up(GGMLRunnerContext* ctx, ggml_tensor* x, int64_t b = 1) {
+            clear_cache();
+            auto decoder = std::dynamic_pointer_cast<Decoder3d>(blocks["decoder"]);
+            _conv_idx    = 0;
+            auto out     = decoder->forward_up(ctx, x, b, _feat_map, _conv_idx, 0);
+            out          = unpatchify(ctx, out, patch_size, b);
+            clear_cache();
+            return out;
+        }
+
+        int64_t decode_mid_channels() {
+            return std::dynamic_pointer_cast<Decoder3d>(blocks["decoder"])->mid_channels();
+        }
+
+        int decode_up_context_rows() {
+            return std::dynamic_pointer_cast<Decoder3d>(blocks["decoder"])->up_context_rows();
+        }
+
         ggml_tensor* decode_tiled_chunk(GGMLRunnerContext* ctx,
                                         ggml_tensor* z,
                                         int chunk_idx,
@@ -1445,6 +1546,367 @@ namespace WAN {
             return gf;
         }
 
+        // Negative plans bands only when the whole frame does not fit; 0 never bands, N > 0 forces N bands.
+        int forced_bands = -1;
+
+        using VAE::decode;
+
+        bool band_decode_eligible(const sd::Tensor<float>& z, bool decode_video, bool circular_y) const {
+            const int64_t frames = z.dim() == 5 ? z.shape()[2] : 1;
+            return !decode_video && !circular_y && frames == 1 && forced_bands != 0 &&
+                   (sd_version_is_krea2(version) || version == VERSION_QWEN_IMAGE_2_1);
+        }
+
+        // An exact decode replaces the requested spatial tiles for single images; the tiles stay the fallback.
+        sd::Tensor<float> decode(int n_threads,
+                                 const sd::Tensor<float>& x,
+                                 sd_tiling_params_t tiling_params,
+                                 bool decode_video = false,
+                                 bool circular_x   = false,
+                                 bool circular_y   = false,
+                                 bool silent       = false) override {
+            if (resolve_tiling_params(tiling_params).enabled && band_decode_eligible(x, decode_video, circular_y)) {
+                sd_tiling_params_t whole = tiling_params;
+                whole.enabled            = false;
+                auto output              = VAE::decode(n_threads, x, whole, decode_video, circular_x, circular_y, silent);
+                if (!output.empty() || last_compute_status() != GGML_STATUS_ALLOC_FAILED) {
+                    return output;
+                }
+                LOG_WARN("Wan VAE: no room for an exact decode; using the requested tiles");
+            }
+            return VAE::decode(n_threads, x, tiling_params, decode_video, circular_x, circular_y, silent);
+        }
+
+        ggml_cgraph* build_mid_graph(const sd::Tensor<float>& z) {
+            ggml_cgraph* gf = new_graph_custom(10240);
+            auto runner_ctx = get_context();
+            ggml_build_forward_expand(gf, ae.decode_mid(&runner_ctx, make_input(z)));
+            return gf;
+        }
+
+        ggml_cgraph* build_up_graph(const sd::Tensor<float>& mid_rows) {
+            ggml_cgraph* gf = new_graph_custom(10240);
+            auto runner_ctx = get_context();
+            ggml_build_forward_expand(gf, ae.decode_up(&runner_ctx, make_input(mid_rows)));
+            return gf;
+        }
+
+        ggml_cgraph* build_up_graph(int64_t width, int64_t rows) {
+            ggml_cgraph* gf = new_graph_custom(10240);
+            auto runner_ctx = get_context();
+            ggml_tensor* in = ggml_new_tensor_4d(compute_ctx, GGML_TYPE_F32, width, rows, 1, ae.decode_mid_channels());
+            ggml_build_forward_expand(gf, ae.decode_up(&runner_ctx, in));
+            return gf;
+        }
+
+        // Device memory a graph needs: its compute buffer plus the largest operand conversion a cuBLAS matmul takes
+        // from the CUDA pool, which aborts the process instead of failing the graph when it runs short. Depending on
+        // the device, a matmul with a non-F32 operand computes in F32 (both operands converted, src0 in chunks of at
+        // most 512 MiB, as on the P40) or in F16 (the F32 operand converted, an F16 result), so this takes the larger.
+        size_t estimate_graph_bytes(get_graph_cb_t get_graph) {
+            ggml_cgraph* gf = nullptr;
+            if (!prepare_compute_graph(get_graph, &gf)) {
+                return SIZE_MAX;
+            }
+            size_t buffer         = 0;
+            ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(runtime_backend));
+            ggml_gallocr_reserve_n_size(galloc, gf, nullptr, nullptr, &buffer);
+            ggml_gallocr_free(galloc);
+            size_t pool = 0;
+            for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                ggml_tensor* node = ggml_graph_node(gf, i);
+                if (node->op != GGML_OP_MUL_MAT ||
+                    (node->src[0]->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_F32)) {
+                    continue;
+                }
+                constexpr size_t max_src0_convert = 512ull << 20;
+                const ggml_tensor* src0 = node->src[0];
+                const ggml_tensor* src1 = node->src[1];
+                const size_t src0_f32   = ggml_nelements(src0) * sizeof(float);
+                const size_t row_f32    = src0_f32 / std::max<int64_t>(1, src0->ne[1]);
+                size_t as_f32           = src1->type == GGML_TYPE_F32 ? 0 : ggml_nelements(src1) * sizeof(float);
+                if (src0->type != GGML_TYPE_F32) {
+                    as_f32 += std::min(src0_f32, std::max<size_t>(1, max_src0_convert / row_f32) * row_f32);
+                }
+                size_t as_f16 = ggml_nelements(node) * sizeof(ggml_fp16_t);
+                for (const ggml_tensor* src : {src0, src1}) {
+                    as_f16 += src->type == GGML_TYPE_F32 ? ggml_nelements(src) * sizeof(ggml_fp16_t) : 0;
+                }
+                pool = std::max(pool, std::max(as_f32, as_f16));
+            }
+            free_compute_ctx();
+            return buffer + pool;
+        }
+
+        // Free device memory for one graph, less what the weights take when they are staged per graph.
+        size_t decode_budget() {
+            constexpr size_t slack    = 512ull << 20;
+            ggml_backend_dev_t device = ggml_backend_get_device(runtime_backend);
+            size_t free_bytes         = 0;
+            size_t total_bytes        = 0;
+            ggml_backend_dev_memory(device, &free_bytes, &total_bytes);
+            free_bytes += reusable_compute_buffer_bytes();
+            std::map<std::string, ggml_tensor*> tensors;
+            get_param_tensors(tensors);
+            for (const auto& entry : tensors) {
+                ggml_backend_buffer_t buffer = entry.second->buffer;
+                if (buffer == nullptr || ggml_backend_buffer_is_host(buffer) ||
+                    ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buffer)) != device) {
+                    free_bytes -= std::min(free_bytes, ggml_nbytes(entry.second));
+                }
+            }
+            return free_bytes > slack ? free_bytes - slack : 0;
+        }
+
+        // Kept latent rows [start, end) of count bands whose inputs, widened by context rows on each side but
+        // clipped at the frame, are equal; the two edge bands therefore keep more rows.
+        static std::vector<std::pair<int64_t, int64_t>> make_bands(int64_t rows, int64_t context, int64_t count) {
+            const int64_t input = std::min(rows, (rows + 2 * context * (count - 1) + count - 1) / count);
+            std::vector<std::pair<int64_t, int64_t>> bands;
+            int64_t start = 0;
+            while (start < rows) {
+                const int64_t keep = start == 0 ? input - context : input - 2 * context;
+                const bool last    = static_cast<int64_t>(bands.size()) + 1 >= count;
+                const int64_t end  = last ? rows : std::min(rows, start + std::max<int64_t>(1, keep));
+                bands.emplace_back(start, end);
+                start = end;
+            }
+            return bands;
+        }
+
+        // Other devices a large frame may spread its bands over, each with a helper decoder holding its own copy of
+        // the weights read from decode_loader.
+        std::vector<ggml_backend_t> decode_devices;
+        std::shared_ptr<ModelLoader> decode_loader;
+
+        struct DecodeHelper {
+            std::unique_ptr<WanVAERunner> runner;
+            ggml_backend_buffer_t weights = nullptr;
+
+            ~DecodeHelper() {
+                runner.reset();
+                if (weights != nullptr) {
+                    ggml_backend_buffer_free(weights);
+                }
+            }
+        };
+
+        void set_decode_devices(std::vector<ggml_backend_t> backends, std::shared_ptr<ModelLoader> loader) {
+            decode_devices = std::move(backends);
+            decode_loader  = std::move(loader);
+        }
+
+        void make_decode_helper(DecodeHelper& helper, ggml_backend_t backend) {
+            helper.runner = std::make_unique<WanVAERunner>(backend, decode_loader->get_tensor_storage_map(), weight_prefix, true, version);
+            helper.runner->set_flash_attention_enabled(flash_attn_enabled);
+            helper.runner->set_sage_attention_enabled(sage_attn_enabled);
+            helper.runner->set_scale_overrides(linear_scale, attn_scale);
+            helper.runner->set_circular_axes(circular_x_enabled, circular_y_enabled);
+            helper.runner->set_conv2d_direct_enabled(conv2d_direct_enabled);
+            helper.runner->set_conv3d_direct_enabled(conv3d_direct_enabled);
+        }
+
+        bool load_decode_helper(DecodeHelper& helper, ggml_backend_t backend) {
+            std::map<std::string, ggml_tensor*> tensors;
+            helper.runner->get_param_tensors(tensors);
+            helper.weights = ggml_backend_alloc_ctx_tensors(helper.runner->params_ctx, backend);
+            if (helper.weights == nullptr) {
+                LOG_WARN("not enough memory for a Wan VAE decode helper on %s", ggml_backend_name(backend));
+                return false;
+            }
+            std::set<std::string> names;
+            for (const auto& entry : tensors) {
+                names.insert(entry.first);
+            }
+            if (!decode_loader->load_tensors(
+                    [&](const TensorStorage& tensor_storage, ggml_tensor** dst_tensor) {
+                        auto it = tensors.find(tensor_storage.name);
+                        if (it != tensors.end()) {
+                            *dst_tensor = it->second;
+                        }
+                        return true;
+                    },
+                    false,
+                    &names,
+                    false)) {
+                LOG_WARN("failed to load Wan VAE decode helper weights on %s", ggml_backend_name(backend));
+                return false;
+            }
+            return true;
+        }
+
+        sd::Tensor<float> decode_band(int n_threads, const sd::Tensor<float>& mid, std::pair<int64_t, int64_t> band, int64_t context) {
+            const int64_t rows     = mid.shape()[1];
+            const int64_t in_start = std::max<int64_t>(0, band.first - context);
+            const int64_t in_end   = std::min<int64_t>(rows, band.second + context);
+            auto mid_rows          = sd::ops::slice(mid, 1, in_start, in_end);
+            auto out               = restore_trailing_singleton_dims(
+                GGMLRunner::compute([&]() { return build_up_graph(mid_rows); }, n_threads, false),
+                static_cast<size_t>(mid.dim()));
+            if (out.empty()) {
+                return {};
+            }
+            const int64_t scale = out.shape()[1] / (in_end - in_start);
+            return sd::ops::slice(out, 1, (band.first - in_start) * scale, (band.second - in_start) * scale);
+        }
+
+        // Returns false to leave the frame to the whole-frame decode.
+        bool decode_in_bands(const int n_threads, const sd::Tensor<float>& z, sd::Tensor<float>& output) {
+            const int64_t width   = z.shape()[0];
+            const int64_t rows    = z.shape()[1];
+            const int64_t context = ae.decode_up_context_rows();
+            if (rows <= 2 * context + 1) {
+                return false;
+            }
+            size_t budget = decode_budget();
+            if (forced_bands < 0 && estimate_graph_bytes([&]() { return build_graph(z, true); }) <= budget) {
+                return false;
+            }
+
+            const int64_t t0 = ggml_time_ms();
+            auto mid         = restore_trailing_singleton_dims(
+                GGMLRunner::compute([&]() { return build_mid_graph(z); }, n_threads, false),
+                static_cast<size_t>(z.dim()));
+            if (mid.empty()) {
+                return false;
+            }
+            // The middle block's buffer would otherwise stay allocated under the bands.
+            release_compute_workspace();
+            const int64_t t_mid = ggml_time_ms();
+
+            // Bands go to this device and to helpers on decode_devices; this device must fit every band, as it redoes
+            // the ones a helper fails. The plan takes the band count that minimises rounds times band height.
+            constexpr size_t slack = 512ull << 20;
+            budget                 = decode_budget();
+            std::vector<size_t> budgets;
+            if (decode_loader != nullptr && weight_adapter == nullptr) {
+                std::map<std::string, ggml_tensor*> tensors;
+                get_param_tensors(tensors);
+                size_t weight_bytes = 0;
+                for (const auto& entry : tensors) {
+                    weight_bytes += ggml_nbytes(entry.second);
+                }
+                for (ggml_backend_t backend : decode_devices) {
+                    size_t free_bytes  = 0;
+                    size_t total_bytes = 0;
+                    ggml_backend_dev_memory(ggml_backend_get_device(backend), &free_bytes, &total_bytes);
+                    budgets.push_back(free_bytes > weight_bytes + slack ? free_bytes - weight_bytes - slack : 0);
+                }
+            }
+            auto input_rows = [&](int64_t c) {
+                return std::min(rows, make_bands(rows, context, c)[0].second + context);
+            };
+            auto helpers_fitting = [&](size_t bytes) {
+                return static_cast<int64_t>(std::count_if(budgets.begin(), budgets.end(), [&](size_t b) { return b >= bytes; }));
+            };
+            const int64_t max_count = rows - 2 * context;
+            int64_t count           = 0;
+            size_t band_bytes       = 0;
+            int64_t best_cost       = 0;
+            for (int64_t c = forced_bands > 0 ? std::min<int64_t>(forced_bands, max_count) : 2; c <= max_count; ++c) {
+                const int64_t in_rows = input_rows(c);
+                const size_t bytes    = estimate_graph_bytes([&]() { return build_up_graph(width, in_rows); });
+                const int64_t fitting = helpers_fitting(bytes);
+                const int64_t cost    = (c + fitting) / (fitting + 1) * in_rows;
+                if (forced_bands > 0 || (bytes <= budget && (count == 0 || cost < best_cost))) {
+                    count      = c;
+                    band_bytes = bytes;
+                    best_cost  = cost;
+                }
+                if (forced_bands > 0 || (count > 0 && fitting == static_cast<int64_t>(budgets.size()) && c > fitting)) {
+                    break;
+                }
+            }
+            if (count == 0) {
+                LOG_WARN("Wan VAE: not even a band of %lld latent rows fits in %.0f MB",
+                         (long long)(2 * context + 1), budget / 1048576.0);
+                return false;
+            }
+            const auto bands = make_bands(rows, context, count);
+
+            std::vector<ggml_backend_t> helper_backends;
+            for (size_t h = 0; h < budgets.size() && helper_backends.size() + 1 < bands.size(); ++h) {
+                if (budgets[h] >= band_bytes) {
+                    helper_backends.push_back(decode_devices[h]);
+                }
+            }
+            std::vector<DecodeHelper> helpers(helper_backends.size());
+            for (size_t h = 0; h < helpers.size(); ++h) {
+                make_decode_helper(helpers[h], helper_backends[h]);
+            }
+            LOG_INFO("Wan VAE: decoding %lld latent rows in %zu bands (%lld context rows each side), ~%.0f MB each, on %zu device(s)",
+                     (long long)rows, bands.size(), (long long)context, band_bytes / 1048576.0, helpers.size() + 1);
+
+            std::vector<sd::Tensor<float>> outputs(bands.size());
+            std::atomic<size_t> next_band{0};
+            std::atomic<int> helper_bands{0};
+            auto work = [&](WanVAERunner* runner, bool helper) {
+                for (size_t i = next_band++; i < bands.size(); i = next_band++) {
+                    try {
+                        outputs[i] = runner->decode_band(n_threads, mid, bands[i], context);
+                    } catch (...) {
+                        LOG_WARN("Wan VAE band %zu failed on %s", i, ggml_backend_name(runner->runtime_backend));
+                    }
+                    if (outputs[i].empty()) {
+                        return;
+                    }
+                    if (helper) {
+                        ++helper_bands;
+                    }
+                }
+            };
+            std::mutex load_mutex;
+            std::vector<std::thread> threads;
+            for (size_t h = 0; h < helpers.size(); ++h) {
+                threads.emplace_back([&, h]() {
+                    ggml_backend_t backend = helper_backends[h];
+                    try {
+                        {
+                            std::lock_guard<std::mutex> lock(load_mutex);
+                            if (!load_decode_helper(helpers[h], backend)) {
+                                return;
+                            }
+                        }
+                        if (helpers[h].runner->decode_budget() < band_bytes) {
+                            LOG_WARN("Wan VAE decode helper on %s skipped: no room for a band", ggml_backend_name(backend));
+                            return;
+                        }
+                        work(helpers[h].runner.get(), true);
+                        helpers[h].runner->runner_end();
+                    } catch (...) {
+                        LOG_WARN("Wan VAE decode helper on %s failed", ggml_backend_name(backend));
+                    }
+                });
+            }
+            work(this, false);
+            for (auto& thread : threads) {
+                thread.join();
+            }
+            helpers.clear();
+
+            for (size_t i = 0; i < bands.size(); ++i) {
+                if (outputs[i].empty()) {
+                    outputs[i] = decode_band(n_threads, mid, bands[i], context);
+                    if (outputs[i].empty()) {
+                        output = {};
+                        return true;
+                    }
+                }
+            }
+            if (helper_bands > 0) {
+                LOG_INFO("Wan VAE: decoded %d of %zu bands on other devices", helper_bands.load(), bands.size());
+            }
+            const int64_t scale = outputs[0].shape()[1] / (bands[0].second - bands[0].first);
+            auto shape          = outputs[0].shape();
+            shape[1]            = rows * scale;
+            output              = sd::Tensor<float>(shape);
+            for (size_t i = 0; i < bands.size(); ++i) {
+                sd::ops::slice_assign(&output, 1, bands[i].first * scale, bands[i].second * scale, outputs[i]);
+            }
+            LOG_VERBOSE("Wan VAE: middle block %.2fs, bands %.2fs", (t_mid - t0) / 1000.0, (ggml_time_ms() - t_mid) / 1000.0);
+            return true;
+        }
+
         ggml_cgraph* build_temporal_tile_graph(const sd::Tensor<float>& z_tensor, int chunk_idx, int decode_frames) {
             ggml_cgraph* gf = new_graph_custom(std::max<size_t>(20480, 10240 * z_tensor.shape()[2]));
 
@@ -1527,6 +1989,15 @@ namespace WAN {
             sd::Tensor<float> input;
             if (z.dim() == 4) {
                 input = z.unsqueeze(2);
+            }
+            const auto& frame = input.empty() ? z : input;
+            sd::Tensor<float> banded;
+            if (decode_graph && band_decode_eligible(frame, false, circular_y_enabled) &&
+                decode_in_bands(n_threads, frame, banded)) {
+                if (!banded.empty() && z.dim() == 4) {
+                    banded.squeeze_(2);
+                }
+                return banded;
             }
             auto get_graph = [&]() -> ggml_cgraph* {
                 return build_graph(input.empty() ? z : input, decode_graph);
