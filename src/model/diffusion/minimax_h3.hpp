@@ -111,9 +111,6 @@ namespace MiniMaxH3 {
                     throw std::runtime_error("invalid MiniMax-H3 output head shape");
                 }
                 config.pdd_num_inference_steps = weight->ne[1] / patch_dim;
-                if (config.pdd_num_inference_steps != 1 && (config.audio_latent_channels != 0 || config.pdd_num_inference_steps != 6)) {
-                    throw std::runtime_error("unsupported MiniMax-H3 output head bank");
-                }
             }
             if (config.audio_latent_channels == 0 && config.pdd_num_inference_steps != 6) {
                 throw std::runtime_error("MiniMax-H3-Image requires a checkpoint with its six-step PDD heads included");
@@ -805,6 +802,32 @@ namespace MiniMaxH3 {
         return weights;
     }
 
+    // An audio-video PDD checkpoint stacks one output head per interval of a uniform grid on unshifted time. Head 0 is
+    // stored in full and every later head as its offset from head 0, so a step's dt-weighted mean of the heads it
+    // spans is head 0 plus the weighted offsets, merged into one weight before projecting.
+    struct OutputHeads : public Linear {
+        int64_t heads;
+
+        OutputHeads(int64_t in_features, int64_t out_features, int64_t heads)
+            : Linear(in_features, out_features * heads, true, true),
+              heads(heads) {}
+
+        std::pair<ggml_tensor*, ggml_tensor*> merge(GGMLRunnerContext* ctx, ggml_tensor* coefficients) {
+            auto g     = ctx->ggml_ctx;
+            auto rows  = out_features / heads;
+            auto blend = [&](ggml_tensor* bank, int64_t width) {
+                auto flat = ggml_reshape_2d(g, bank, width, heads);
+                return ggml_mul_mat(g, ggml_cont(g, ggml_transpose(g, flat)), coefficients);
+            };
+            return {ggml_reshape_2d(g, blend(params["weight"], in_features * rows), in_features, rows),
+                    ggml_reshape_1d(g, blend(params["bias"], rows), rows)};
+        }
+    };
+
+    static bool uses_av_output_heads(const Config& config) {
+        return config.pdd_num_inference_steps > 1 && config.audio_latent_channels > 0;
+    }
+
     struct FinalLayer : public GGMLBlock {
         Config config;
 
@@ -818,6 +841,13 @@ namespace MiniMaxH3 {
                                                                             1,
                                                                             !config.uses_adaln_curves(),
                                                                             config.uses_adaln_curves());
+            if (uses_av_output_heads(config)) {
+                blocks["video_out"] = std::make_shared<OutputHeads>(config.hidden_size, video_dim, config.pdd_num_inference_steps);
+                blocks["audio_out"] = std::make_shared<OutputHeads>(config.hidden_size,
+                                                                    config.audio_latent_channels,
+                                                                    config.pdd_num_inference_steps);
+                return;
+            }
             blocks["video_out"] =
                 std::make_shared<Linear>(config.hidden_size, video_dim * config.pdd_num_inference_steps, true, true);
             if (config.audio_latent_channels > 0) {
@@ -831,7 +861,8 @@ namespace MiniMaxH3 {
                                                       const TokenModulationSpan& video,
                                                       const TokenModulationSpan& audio,
                                                       float sigma,
-                                                      float sigma_next) {
+                                                      float sigma_next,
+                                                      ggml_tensor* av_head_coefficients) {
             auto norm      = std::dynamic_pointer_cast<RMSNorm>(blocks["norm"]);
             auto adaln     = std::dynamic_pointer_cast<AdaLayerNormModulation>(blocks["adaln_proj"]);
             auto video_out = std::dynamic_pointer_cast<Linear>(blocks["video_out"]);
@@ -843,16 +874,31 @@ namespace MiniMaxH3 {
                                 ggml_add(ctx->ggml_ctx, value, ggml_mul(ctx->ggml_ctx, value, row[1])),
                                 row[0]);
             };
-            auto project = [&](const std::shared_ptr<Linear>& out, const TokenModulationSpan& segment) {
+            auto project = [&](const std::shared_ptr<Linear>& out, const TokenModulationSpan& segment, int column) {
+                std::pair<ggml_tensor*, ggml_tensor*> head = {nullptr, nullptr};
+                if (uses_av_output_heads(config)) {
+                    GGML_ASSERT(av_head_coefficients != nullptr);
+                    head = std::dynamic_pointer_cast<OutputHeads>(out)->merge(
+                        ctx,
+                        ggml_view_2d(ctx->ggml_ctx,
+                                     av_head_coefficients,
+                                     av_head_coefficients->ne[0],
+                                     1,
+                                     av_head_coefficients->nb[1],
+                                     column * av_head_coefficients->nb[1]));
+                }
                 ggml_tensor* result = nullptr;
                 for (const auto& span : chunk_spans({segment}, BLOCK_TOKEN_CHUNK)) {
-                    auto part = out->forward(ctx, apply(span));
-                    result    = result == nullptr ? part : ggml_concat(ctx->ggml_ctx, result, part, 1);
+                    auto value = apply(span);
+                    auto part  = head.first == nullptr
+                                     ? out->forward(ctx, value)
+                                     : ggml_add(ctx->ggml_ctx, ggml_mul_mat(ctx->ggml_ctx, head.first, value), head.second);
+                    result     = result == nullptr ? part : ggml_concat(ctx->ggml_ctx, result, part, 1);
                 }
                 return result;
             };
-            auto prediction = project(video_out, video);
-            if (config.pdd_num_inference_steps > 1) {
+            auto prediction = project(video_out, video, 0);
+            if (config.pdd_num_inference_steps > 1 && !uses_av_output_heads(config)) {
                 GGML_ASSERT(std::isfinite(sigma_next));
                 auto weights      = pdd_head_weights(sigma, sigma_next);
                 const int64_t dim = prediction->ne[0] / config.pdd_num_inference_steps;
@@ -867,7 +913,7 @@ namespace MiniMaxH3 {
             }
             ggml_tensor* audio_prediction = nullptr;
             if (config.audio_latent_channels > 0) {
-                audio_prediction = project(std::dynamic_pointer_cast<Linear>(blocks["audio_out"]), audio);
+                audio_prediction = project(std::dynamic_pointer_cast<Linear>(blocks["audio_out"]), audio, 1);
             }
             return {prediction, audio_prediction};
         }
@@ -1004,7 +1050,8 @@ namespace MiniMaxH3 {
                                                       const TokenModulationSpan& video_segment,
                                                       const TokenModulationSpan& audio_segment,
                                                       float sigma,
-                                                      float sigma_next) {
+                                                      float sigma_next,
+                                                      ggml_tensor* av_head_coefficients) {
             auto video_proj = std::dynamic_pointer_cast<Linear>(blocks["video_patch_proj"]);
 
             std::vector<std::pair<int64_t, int64_t>> condition_video_ranges;
@@ -1146,7 +1193,7 @@ namespace MiniMaxH3 {
             }
 
             auto final_layer = std::dynamic_pointer_cast<FinalLayer>(blocks["final_layer"]);
-            auto output      = final_layer->forward(ctx, h, t_emb, video_segment, audio_segment, sigma, sigma_next);
+            auto output      = final_layer->forward(ctx, h, t_emb, video_segment, audio_segment, sigma, sigma_next, av_head_coefficients);
             auto video_out   = DiT::unpatchify_3d(ctx,
                                                   output.first,
                                                   video->ne[2] / config.patch_t,
@@ -1421,6 +1468,7 @@ namespace MiniMaxH3 {
         sd::Tensor<int32_t> curve_index_input_cache;
         sd::Tensor<int32_t> curve_upper_index_input_cache;
         sd::Tensor<float> curve_fraction_input_cache;
+        sd::Tensor<float> av_head_coefficient_input_cache;
 
         MiniMaxH3Runner(ggml_backend_t backend,
                         const String2TensorStorage& tensors,
@@ -1477,6 +1525,35 @@ namespace MiniMaxH3 {
                                     video->ne[2],
                                     (values + padding) / divisor);
             return ggml_concat(ctx, video, audio, 3);
+        }
+
+        // Column 0 blends the video heads, column 1 the audio heads; the interval is found on the video
+        // schedule, the dt weights use each stream's own shift.
+        static sd::Tensor<float> av_head_coefficients(int64_t heads,
+                                                      float sigma,
+                                                      float next_sigma,
+                                                      float video_shift,
+                                                      float audio_shift) {
+            auto grid_index = [&](float s) {
+                return static_cast<int64_t>(std::nearbyint((1.0 - time_shift_sigma(s, video_shift, 1.f)) * heads));
+            };
+            int64_t start = std::min(grid_index(sigma), heads - 1);
+            int64_t stop  = std::min(std::max(grid_index(next_sigma), start + 1), heads);
+            std::vector<float> values(static_cast<size_t>(heads * 2), 0.f);
+            const float shifts[2] = {video_shift, audio_shift};
+            for (int column = 0; column < 2; ++column) {
+                auto shifted = [&](int64_t k) {
+                    double t = 1.0 - static_cast<double>(k) / static_cast<double>(heads);
+                    return shifts[column] * t / (1.0 + (shifts[column] - 1.0) * t);
+                };
+                double total = shifted(start) - shifted(stop);
+                float* row   = values.data() + column * heads;
+                row[0]       = 1.f;
+                for (int64_t k = std::max<int64_t>(start, 1); k < stop; ++k) {
+                    row[k] = static_cast<float>((shifted(k) - shifted(k + 1)) / total);
+                }
+            }
+            return sd::Tensor<float>({heads, 2}, values);
         }
 
         ggml_cgraph* build_graph(const sd::Tensor<float>& packed,
@@ -1616,6 +1693,17 @@ namespace MiniMaxH3 {
                 }
             }
 
+            ggml_tensor* av_head_coefficient_input = nullptr;
+            if (uses_av_output_heads(config)) {
+                GGML_ASSERT(std::isfinite(video_sigma_next));
+                av_head_coefficient_input_cache = av_head_coefficients(config.pdd_num_inference_steps,
+                                                                       sigma_v,
+                                                                       video_sigma_next,
+                                                                       video_shift,
+                                                                       audio_shift);
+                av_head_coefficient_input       = make_input(av_head_coefficient_input_cache);
+            }
+
             auto graph      = new_graph_custom(H3_GRAPH_SIZE);
             auto runner_ctx = get_context(graph);
             auto output     = model.forward(&runner_ctx,
@@ -1635,7 +1723,8 @@ namespace MiniMaxH3 {
                                             layout.video_segment,
                                             layout.audio_segment,
                                             sigma_v,
-                                            video_sigma_next);
+                                            video_sigma_next,
+                                            av_head_coefficient_input);
             // Convert the model's audio velocity to d(c_a) / d(sigma_v).
             if (output.second != nullptr) {
                 output.second = ggml_add(compute_ctx,
