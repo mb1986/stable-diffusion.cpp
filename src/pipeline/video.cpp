@@ -573,7 +573,10 @@ namespace sd::pipeline {
                                         int height) {
                 return sd::ops::interpolate(
                     image,
-                    std::vector<int64_t>{width, height, image.shape()[2], image.shape()[3]});
+                    std::vector<int64_t>{width, height, image.shape()[2], image.shape()[3]},
+                    sd::ops::InterpolateMode::Lanczos,
+                    false,
+                    true);
             };
 
             auto encode_reference_audio = [&](const sd_audio_t& audio,
