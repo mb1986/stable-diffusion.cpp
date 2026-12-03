@@ -70,6 +70,8 @@ static void preview_callback(int step, int frame_count, sd_image_t* frames, bool
     job->preview_step        = step < 0 ? -step : step;
     job->preview_pass        = info.sample_pass;
     job->preview_total_steps = info.total_steps;
+    job->preview_image       = info.image;
+    job->preview_images      = info.images;
 }
 
 static void clear_preview_callback() {
@@ -332,6 +334,10 @@ json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJo
                 {"total_steps", job.preview_total_steps},
                 {"b64_json", job.preview_b64},
             };
+            if (job.preview_images > 0) {
+                result["preview"]["image"]  = job.preview_image;
+                result["preview"]["images"] = job.preview_images;
+            }
         }
     }
 

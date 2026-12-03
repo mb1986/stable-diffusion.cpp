@@ -103,6 +103,7 @@ sd_progress_cb_t sd_get_progress_callback();
 void* sd_get_progress_callback_data();
 
 void sd_begin_preview_pass(int total_steps);
+void sd_begin_preview_image(int image, int images);
 sd_preview_cb_t sd_get_preview_callback();
 void* sd_get_preview_callback_data();
 preview_t sd_get_preview_mode();

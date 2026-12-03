@@ -743,6 +743,13 @@ void sd_begin_preview_pass(int total_steps) {
     }
 }
 
+void sd_begin_preview_image(int image, int images) {
+    if (sd_preview_cb != nullptr) {
+        sd_preview_info.image  = image;
+        sd_preview_info.images = images;
+    }
+}
+
 sd_preview_info_t sd_get_preview_info() {
     return sd_preview_info;
 }

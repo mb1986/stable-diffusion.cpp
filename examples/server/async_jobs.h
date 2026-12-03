@@ -66,6 +66,8 @@ struct AsyncGenerationJob {
     int preview_pass          = 0;
     int preview_step          = 0;
     int preview_total_steps   = 0;
+    int preview_image         = 0;
+    int preview_images        = 0;
 };
 
 struct AsyncJobManager {

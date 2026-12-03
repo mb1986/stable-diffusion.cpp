@@ -1002,6 +1002,7 @@ namespace sd::pipeline {
             int64_t sampling_start = ggml_time_ms();
             int64_t cur_seed       = request.seed_for_batch(b);
             LOG_INFO("generating image: %i/%i - seed %" PRId64, b + 1, request.batch_count, cur_seed);
+            sd_begin_preview_image(b + 1, request.batch_count);
 
             sd->rng->manual_seed(cur_seed);
             sd->sampler_rng->manual_seed(cur_seed);

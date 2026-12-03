@@ -514,6 +514,8 @@ typedef void (*sd_preview_cb_t)(int step, int frame_count, sd_image_t* frames, b
 typedef struct {
     int sample_pass;
     int total_steps;
+    int image;
+    int images;
 } sd_preview_info_t;
 typedef bool (*sd_graph_eval_callback_t)(struct ggml_tensor* t, bool ask, void* user_data);
 
@@ -530,7 +532,8 @@ SD_API void sd_set_generation_progress_callback(sd_ctx_t* ctx, sd_generation_pro
 SD_API void sd_set_preview_callback(sd_preview_cb_t cb, enum preview_t mode, int interval, bool denoised, bool noisy, void* data);
 // Query from a preview callback. Passes are numbered from 1 since the last
 // sd_set_preview_callback call; total_steps is the actual count in that pass.
-// Both fields are zero before sampling starts.
+// Both fields are zero before sampling starts. image counts from 1 within a batch of images;
+// both batch fields stay zero for video.
 SD_API sd_preview_info_t sd_get_preview_info();
 SD_API void sd_set_backend_eval_callback(sd_graph_eval_callback_t cb, void* data);
 SD_API int32_t sd_get_num_physical_cores();
