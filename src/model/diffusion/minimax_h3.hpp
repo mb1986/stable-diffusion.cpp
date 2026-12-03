@@ -21,7 +21,7 @@
 
 namespace MiniMaxH3 {
 
-    constexpr int H3_GRAPH_SIZE                   = 131072;
+    constexpr int H3_GRAPH_SIZE                   = 262144;
     constexpr float DEFAULT_ATTN_CHUNK_BUDGET_GIB = 2.f;
     constexpr float FRAME_RESCALE                 = 5.f / 3.f;
     constexpr float VISUAL_COND_TIMESTEP          = 0.999f;
@@ -434,16 +434,15 @@ namespace MiniMaxH3 {
             return attend_heads(ctx, qkv, pe);
         }
 
-        ggml_tensor* attend_heads(GGMLRunnerContext* ctx,
-                                  const std::vector<ggml_tensor*>& qkv,
-                                  ggml_tensor* pe) {
+        // Query, key and value with the query and key normalised, rotated and laid out for attention: q and k are
+        // [head_dim, sequence, heads * batch], v is [head_dim, heads, sequence, batch].
+        std::array<ggml_tensor*, 3> prepare_qkv(GGMLRunnerContext* ctx,
+                                                const std::vector<ggml_tensor*>& qkv,
+                                                ggml_tensor* pe) {
             auto q_norm = std::dynamic_pointer_cast<RMSNorm>(blocks["q_norm"]);
             auto k_norm = std::dynamic_pointer_cast<RMSNorm>(blocks["k_norm"]);
-            auto q      = qkv[0];
-            auto k      = qkv[1];
-            auto v      = qkv[2];
-            q           = q_norm->forward(ctx, q);
-            k           = k_norm->forward(ctx, k);
+            auto q      = q_norm->forward(ctx, qkv[0]);
+            auto k      = k_norm->forward(ctx, qkv[1]);
             if (pe != nullptr) {
                 q = apply_partial_rope(ctx, q, pe);
                 k = apply_partial_rope(ctx, k, pe);
@@ -451,7 +450,53 @@ namespace MiniMaxH3 {
                 q = attention_layout(ctx->ggml_ctx, q);
                 k = attention_layout(ctx->ggml_ctx, k);
             }
-            auto out = ggml_ext_attention_ext(ctx,
+            return {q, k, qkv[2]};
+        }
+
+        std::array<ggml_tensor*, 3> project(GGMLRunnerContext* ctx,
+                                            ggml_tensor* x,
+                                            ggml_tensor* pe) {
+            return prepare_qkv(ctx, split_qkv(ctx, project_packed_qkv(ctx, x)), pe);
+        }
+
+        float kv_scale(GGMLRunnerContext* ctx) const {
+            return ctx->attn_scale > 0.f ? ctx->attn_scale : 1.f / 128.f;
+        }
+
+        // Keys and values prepared exactly as ggml_ext_attention_ext prepares them for flash attention with this
+        // block's key/value scale: [head_dim, sequence, heads] in F16.
+        std::pair<ggml_tensor*, ggml_tensor*> flash_kv(GGMLRunnerContext* ctx, ggml_tensor* k, ggml_tensor* v) {
+            auto g     = ctx->ggml_ctx;
+            float kvs  = kv_scale(ctx);
+            auto k16   = ggml_cast(g, kvs != 1.f ? ggml_ext_scale(ctx, k, kvs) : k, GGML_TYPE_F16);
+            auto vt    = ggml_permute(g, kvs != 1.f ? ggml_ext_scale(ctx, v, kvs) : v, 0, 2, 1, 3);
+            auto v16   = ggml_cast(g, vt, GGML_TYPE_F16);
+            if (ctx->backend != nullptr && !ggml_backend_supports_op(ctx->backend, v16)) {
+                v16 = ggml_cast(g, ggml_ext_cont(ctx, vt), GGML_TYPE_F16);
+            }
+            v16 = ggml_reshape_3d(g, v16, head_dim, v->ne[2], heads * v->ne[3]);
+            return {k16, v16};
+        }
+
+        // Flash attention of the queries q against keys and values from flash_kv, laid out like attend().
+        ggml_tensor* flash_attend(GGMLRunnerContext* ctx, ggml_tensor* q, ggml_tensor* k16, ggml_tensor* v16) {
+            auto g         = ctx->ggml_ctx;
+            float kvs      = kv_scale(ctx);
+            int64_t length = q->ne[1];
+            auto out       = ggml_flash_attn_ext(g, q, k16, v16, nullptr, 1.f / std::sqrt(static_cast<float>(head_dim)) / kvs, 0, 0);
+            ggml_prec_set_acc(out, GGML_PREC_F32);
+            if (kvs != 1.f) {
+                out = ggml_ext_scale(ctx, out, 1.f / kvs);
+            }
+            out = ggml_view_4d(g, out, head_dim, heads, length, 1, out->nb[1], out->nb[2], out->nb[1] * heads, 0);
+            return ggml_reshape_3d(g, ggml_ext_cont(ctx, out), head_dim * heads, length, 1);
+        }
+
+        ggml_tensor* attend_heads(GGMLRunnerContext* ctx,
+                                  const std::vector<ggml_tensor*>& qkv,
+                                  ggml_tensor* pe) {
+            auto [q, k, v] = prepare_qkv(ctx, qkv, pe);
+            auto out       = ggml_ext_attention_ext(ctx,
                                               q,
                                               k,
                                               v,
@@ -502,13 +547,15 @@ namespace MiniMaxH3 {
             blocks["final_norm"] = std::make_shared<RMSNorm>(config.hidden_size, config.final_norm_eps);
         }
 
-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, bool mark_cuts = true) {
             for (int64_t i = 0; i < num_layers; ++i) {
                 auto block = std::dynamic_pointer_cast<TokenRefinerBlock>(blocks["blocks." + std::to_string(i)]);
                 x          = block->forward(ctx, x);
-                sd::ggml_graph_cut::mark_graph_cut(x,
-                                                   "minimax_h3.token_refiner.blocks." + std::to_string(i),
-                                                   "hidden_states");
+                if (mark_cuts) {
+                    sd::ggml_graph_cut::mark_graph_cut(x,
+                                                       "minimax_h3.token_refiner.blocks." + std::to_string(i),
+                                                       "hidden_states");
+                }
             }
             return std::dynamic_pointer_cast<RMSNorm>(blocks["final_norm"])->forward(ctx, x);
         }
@@ -581,6 +628,21 @@ namespace MiniMaxH3 {
         return ggml_ext_chunk(runner_ctx, selected, expand, 0);
     }
 
+    // Above this many tokens a block runs its projections and MLP one chunk of tokens at a time and updates the
+    // residual stream in place, which bounds the per-chunk intermediates instead of holding them for every token.
+    constexpr int64_t BLOCK_TOKEN_CHUNK = 8192;
+
+    static std::vector<TokenModulationSpan> chunk_spans(const std::vector<TokenModulationSpan>& segments,
+                                                        int64_t max_tokens) {
+        std::vector<TokenModulationSpan> spans;
+        for (const auto& segment : segments) {
+            for (int64_t start = segment.start; start < segment.end; start += max_tokens) {
+                spans.push_back({start, std::min(segment.end, start + max_tokens), segment.modulation_row});
+            }
+        }
+        return spans;
+    }
+
     struct TransformerBlock : public GGMLBlock {
         Config config;
 
@@ -605,17 +667,25 @@ namespace MiniMaxH3 {
                                                                             config.uses_adaln_curves());
         }
 
+        // reuse_input lets the chunked path update x in place; only pass it for an x nothing else reads afterwards.
         ggml_tensor* forward(GGMLRunnerContext* ctx,
                              ggml_tensor* x,
                              ggml_tensor* t_emb,
                              const std::vector<TokenModulationSpan>& segments,
-                             ggml_tensor* pe) {
+                             ggml_tensor* pe,
+                             bool reuse_input = false) {
             auto norm1 = std::dynamic_pointer_cast<RMSNorm>(blocks["norm1"]);
             auto norm2 = std::dynamic_pointer_cast<RMSNorm>(blocks["norm2"]);
             auto attn  = std::dynamic_pointer_cast<Attention>(blocks["attn"]);
             auto mlp   = std::dynamic_pointer_cast<MLP>(blocks["mlp"]);
             auto adaln = std::dynamic_pointer_cast<AdaLayerNormModulation>(blocks["adaln_proj"]);
             auto mods  = adaln->forward(ctx, t_emb);
+
+            if (x->ne[1] > BLOCK_TOKEN_CHUNK && x->ne[2] * x->ne[3] == 1 && ctx->flash_attn_enabled &&
+                !ctx->sage_attn_enabled && ctx->graph != nullptr) {
+                return forward_chunked(ctx, reuse_input ? x : ggml_dup(ctx->ggml_ctx, x), mods,
+                                       chunk_spans(segments, BLOCK_TOKEN_CHUNK), pe);
+            }
 
             std::vector<std::vector<ggml_tensor*>> rows;
             std::vector<ggml_tensor*> inputs;
@@ -645,6 +715,72 @@ namespace MiniMaxH3 {
                 output        = output == nullptr ? h : ggml_concat(ctx->ggml_ctx, output, h, 1);
             }
             return output;
+        }
+
+        // Same computation as forward(), chunked over tokens and updating x in place. Only the flash attention keys
+        // and values exist for every token at once: the first pass builds them chunk by chunk, the second recomputes
+        // each chunk's queries and attends them against all keys, so neither the queries nor the attention output
+        // are ever held for the whole sequence.
+        ggml_tensor* forward_chunked(GGMLRunnerContext* ctx,
+                                     ggml_tensor* x,
+                                     ggml_tensor* mods,
+                                     const std::vector<TokenModulationSpan>& spans,
+                                     ggml_tensor* pe) {
+            auto norm1 = std::dynamic_pointer_cast<RMSNorm>(blocks["norm1"]);
+            auto norm2 = std::dynamic_pointer_cast<RMSNorm>(blocks["norm2"]);
+            auto attn  = std::dynamic_pointer_cast<Attention>(blocks["attn"]);
+            auto mlp   = std::dynamic_pointer_cast<MLP>(blocks["mlp"]);
+            auto g     = ctx->ggml_ctx;
+
+            auto row_mods = [&](const TokenModulationSpan& span) {
+                return modulation_row(ctx, mods, config.hidden_size, 6, 3, span.modulation_row);
+            };
+            auto modulate = [&](ggml_tensor* h, ggml_tensor* shift, ggml_tensor* scale) {
+                return ggml_ext_modulate(ctx, h, shift, scale);
+            };
+            // Writes go through a copy into a view (ggml_set caps its offset at 1 GiB) and are scheduled as they
+            // are built, so every read of x that is built later also runs after them.
+            GGML_ASSERT(ctx->graph != nullptr);
+            auto write_rows = [&](ggml_tensor* dst, ggml_tensor* rows, int64_t start) {
+                auto view = ggml_view_2d(g, dst, dst->ne[0], rows->ne[1], dst->nb[1], start * dst->nb[1]);
+                ctx->expand_graph(ggml_cpy(g, rows, view));
+                return dst;
+            };
+
+            auto project = [&](const TokenModulationSpan& span, const std::vector<ggml_tensor*>& m) {
+                auto h       = modulate(norm1->forward(ctx, ggml_ext_slice(ctx, x, 1, span.start, span.end)), m[0], m[1]);
+                auto span_pe = pe == nullptr ? nullptr : ggml_ext_slice(ctx, pe, 3, span.start, span.end);
+                return attn->project(ctx, h, span_pe);
+            };
+
+            ggml_tensor* k16 = nullptr;
+            ggml_tensor* v16 = nullptr;
+            for (const auto& span : spans) {
+                auto [qs, ks, vs] = project(span, row_mods(span));
+                auto [ks16, vs16] = attn->flash_kv(ctx, ks, vs);
+                k16               = k16 == nullptr ? ks16 : ggml_concat(g, k16, ks16, 1);
+                v16               = v16 == nullptr ? vs16 : ggml_concat(g, v16, vs16, 1);
+                // Schedule this chunk's key and value before the next chunk's projection; otherwise every chunk's
+                // fused qkv output stays alive until the value chain is reached after the whole key chain.
+                ctx->expand_graph(k16);
+                ctx->expand_graph(v16);
+            }
+
+            for (const auto& span : spans) {
+                auto m            = row_mods(span);
+                auto [qs, ks, vs] = project(span, m);
+                auto update       = attn->project_output(ctx, attn->flash_attend(ctx, qs, k16, v16));
+                auto base         = ggml_ext_slice(ctx, x, 1, span.start, span.end);
+                x                 = write_rows(x, ggml_add(g, base, ggml_mul(g, update, m[2])), span.start);
+            }
+
+            for (const auto& span : spans) {
+                auto m    = row_mods(span);
+                auto base = ggml_ext_slice(ctx, x, 1, span.start, span.end);
+                auto h    = modulate(norm2->forward(ctx, base), m[3], m[4]);
+                x         = write_rows(x, ggml_add(g, base, ggml_mul(g, mlp->forward(ctx, h), m[5])), span.start);
+            }
+            return x;
         }
     };
 
@@ -707,7 +843,15 @@ namespace MiniMaxH3 {
                                 ggml_add(ctx->ggml_ctx, value, ggml_mul(ctx->ggml_ctx, value, row[1])),
                                 row[0]);
             };
-            auto prediction = video_out->forward(ctx, apply(video));
+            auto project = [&](const std::shared_ptr<Linear>& out, const TokenModulationSpan& segment) {
+                ggml_tensor* result = nullptr;
+                for (const auto& span : chunk_spans({segment}, BLOCK_TOKEN_CHUNK)) {
+                    auto part = out->forward(ctx, apply(span));
+                    result    = result == nullptr ? part : ggml_concat(ctx->ggml_ctx, result, part, 1);
+                }
+                return result;
+            };
+            auto prediction = project(video_out, video);
             if (config.pdd_num_inference_steps > 1) {
                 GGML_ASSERT(std::isfinite(sigma_next));
                 auto weights      = pdd_head_weights(sigma, sigma_next);
@@ -723,7 +867,7 @@ namespace MiniMaxH3 {
             }
             ggml_tensor* audio_prediction = nullptr;
             if (config.audio_latent_channels > 0) {
-                audio_prediction = std::dynamic_pointer_cast<Linear>(blocks["audio_out"])->forward(ctx, apply(audio));
+                audio_prediction = project(std::dynamic_pointer_cast<Linear>(blocks["audio_out"]), audio);
             }
             return {prediction, audio_prediction};
         }
@@ -774,7 +918,7 @@ namespace MiniMaxH3 {
             }
         }
 
-        ggml_tensor* refine_context(GGMLRunnerContext* ctx, ggml_tensor* context) {
+        ggml_tensor* refine_context(GGMLRunnerContext* ctx, ggml_tensor* context, bool mark_cuts = true) {
             if (context->ne[0] == config.hidden_size) {
                 return context;
             }
@@ -782,10 +926,12 @@ namespace MiniMaxH3 {
             auto condition_proj = std::dynamic_pointer_cast<Linear>(blocks["condition_proj"]);
             auto token_refiner  = std::dynamic_pointer_cast<TokenRefiner>(blocks["token_refiner"]);
             auto projected      = condition_proj->forward(ctx, context);
-            sd::ggml_graph_cut::mark_graph_cut(projected,
-                                               "minimax_h3.condition_proj",
-                                               "hidden_states");
-            return token_refiner->forward(ctx, projected);
+            if (mark_cuts) {
+                sd::ggml_graph_cut::mark_graph_cut(projected,
+                                                   "minimax_h3.condition_proj",
+                                                   "hidden_states");
+            }
+            return token_refiner->forward(ctx, projected, mark_cuts);
         }
 
         ggml_tensor* time_embedding(GGMLRunnerContext* ctx,
@@ -886,7 +1032,6 @@ namespace MiniMaxH3 {
             std::pair<int64_t, int64_t> target_video_range = {video_offset, video_offset + target_video_rows->ne[1]};
             video_rows                                     = video_rows == nullptr ? target_video_rows
                                                                                    : ggml_concat(ctx->ggml_ctx, video_rows, target_video_rows, 1);
-            auto video_embeds                              = video_proj->forward(ctx, video_rows);
 
             auto pack_audio_rows = [&](ggml_tensor* value) {
                 value = ggml_cont(ctx->ggml_ctx, ggml_ext_torch_permute(ctx, value, 2, 0, 1, 3));
@@ -913,11 +1058,50 @@ namespace MiniMaxH3 {
                 audio_rows         = audio_rows == nullptr ? audio : ggml_concat(ctx->ggml_ctx, audio_rows, audio, 1);
                 audio_embeds       = std::dynamic_pointer_cast<Linear>(blocks["audio_patch_proj"])->forward(ctx, audio_rows);
             }
-            context = refine_context(ctx, context);
+            int64_t sequence_length = 0;
+            for (const auto& sequence : sequence_segments) {
+                sequence_length += sequence.end - sequence.start;
+            }
 
-            ggml_tensor* h = nullptr;
-            auto append    = [&](ggml_tensor* value) {
-                h = h == nullptr ? value : ggml_concat(ctx->ggml_ctx, h, value, 1);
+            // A long sequence is assembled in one buffer that the chunked blocks then update in place, with the
+            // video tokens projected chunk by chunk straight into it, so the residual stream exists only once.
+            // Those in-place writes are reachable only through graph order, not through data, so a segmented
+            // (graph cut) execution would drop them; no cuts are marked and the graph always runs whole.
+            const bool chunked = sequence_length > BLOCK_TOKEN_CHUNK && video_rows->ne[2] == 1 && ctx->flash_attn_enabled &&
+                                 !ctx->sage_attn_enabled && ctx->graph != nullptr;
+            context            = refine_context(ctx, context, !chunked);
+
+            auto g                    = ctx->ggml_ctx;
+            ggml_tensor* video_embeds = chunked ? nullptr : video_proj->forward(ctx, video_rows);
+
+            ggml_tensor* h  = nullptr;
+            int64_t written = 0;
+            auto append     = [&](ggml_tensor* value) {
+                if (chunked && h == nullptr) {
+                    // The buffer is the first segment padded to the whole sequence rather than a bare new tensor: the
+                    // scheduler assigns a backend to op outputs, and the later writes are views that inherit it.
+                    GGML_ASSERT(value->type == GGML_TYPE_F32 && value->ne[2] == 1 && value->ne[3] == 1);
+                    h = ggml_pad(g, ggml_is_contiguous(value) ? value : ggml_cont(g, value), 0,
+                                 static_cast<int>(sequence_length - value->ne[1]), 0, 0);
+                    ctx->expand_graph(h);
+                    written = value->ne[1];
+                } else if (chunked) {
+                    auto view = ggml_view_2d(g, h, h->ne[0], value->ne[1], h->nb[1], written * h->nb[1]);
+                    ctx->expand_graph(ggml_cpy(g, value, view));
+                    written += value->ne[1];
+                } else {
+                    h = h == nullptr ? value : ggml_concat(g, h, value, 1);
+                }
+            };
+            auto append_video = [&](std::pair<int64_t, int64_t> range) {
+                if (!chunked) {
+                    append(ggml_ext_slice(ctx, video_embeds, 1, range.first, range.second));
+                    return;
+                }
+                for (int64_t start = range.first; start < range.second; start += BLOCK_TOKEN_CHUNK) {
+                    int64_t end = std::min(range.second, start + BLOCK_TOKEN_CHUNK);
+                    append(video_proj->forward(ctx, ggml_ext_slice(ctx, video_rows, 1, start, end)));
+                }
             };
             for (const auto& sequence : sequence_segments) {
                 if (sequence.kind == SequenceKind::TEXT) {
@@ -925,8 +1109,7 @@ namespace MiniMaxH3 {
                 } else if (sequence.kind == SequenceKind::CONDITION_VIDEO) {
                     GGML_ASSERT(sequence.source_index >= 0 &&
                                 sequence.source_index < static_cast<int32_t>(condition_video_ranges.size()));
-                    auto range = condition_video_ranges[static_cast<size_t>(sequence.source_index)];
-                    append(ggml_ext_slice(ctx, video_embeds, 1, range.first, range.second));
+                    append_video(condition_video_ranges[static_cast<size_t>(sequence.source_index)]);
                 } else if (sequence.kind == SequenceKind::CONDITION_AUDIO) {
                     GGML_ASSERT(sequence.source_index >= 0 &&
                                 sequence.source_index < static_cast<int32_t>(condition_audio_ranges.size()));
@@ -939,14 +1122,11 @@ namespace MiniMaxH3 {
                                           target_audio_range.first,
                                           target_audio_range.second));
                 } else {
-                    append(ggml_ext_slice(ctx,
-                                          video_embeds,
-                                          1,
-                                          target_video_range.first,
-                                          target_video_range.second));
+                    append_video(target_video_range);
                 }
             }
             GGML_ASSERT(h != nullptr);
+            GGML_ASSERT(!chunked || written == sequence_length);
 
             auto t_emb = time_embedding(ctx,
                                         timestep_features,
@@ -957,10 +1137,12 @@ namespace MiniMaxH3 {
             auto pe    = build_rope(ctx, position_ids);
             for (int64_t i = 0; i < config.num_layers; ++i) {
                 auto block = std::dynamic_pointer_cast<TransformerBlock>(blocks["blocks." + std::to_string(i)]);
-                h          = block->forward(ctx, h, t_emb, segments, pe);
-                sd::ggml_graph_cut::mark_graph_cut(h,
-                                                   "minimax_h3.blocks." + std::to_string(i),
-                                                   "hidden_states");
+                h          = block->forward(ctx, h, t_emb, segments, pe, chunked);
+                if (!chunked) {
+                    sd::ggml_graph_cut::mark_graph_cut(h,
+                                                       "minimax_h3.blocks." + std::to_string(i),
+                                                       "hidden_states");
+                }
             }
 
             auto final_layer = std::dynamic_pointer_cast<FinalLayer>(blocks["final_layer"]);
