@@ -36,6 +36,7 @@
 
 #include "conditioning/conditioner.hpp"
 #include "conditioning/conditioning_cache.h"
+#include "model/vae/minimax_h3_vae.hpp"
 #include "core/backend_fit.h"
 #include "extensions/generation_extension.h"
 #include "model/adapter/ip_adapter.hpp"
@@ -3071,6 +3072,27 @@ sd::Tensor<float> StableDiffusionGGML::decode_first_stage(const sd::Tensor<float
                                             : x;
     auto latents                      = first_stage_model->diffusion_to_vae_latents(image_latents);
     auto tiling_params                = first_stage_model->resolve_tiling_params(vae_tiling_params);
+
+    // MiniMax-H3 decodes video in independent temporal chunks; spread them over the other devices of a
+    // tensor-split diffusion model. Not for a split VAE, which would share the devices it computes on.
+    if (auto h3_vae = std::dynamic_pointer_cast<MiniMaxH3VAE::MiniMaxH3VideoVAERunner>(first_stage_model)) {
+        ggml_backend_t diffusion_backend = backend_for(SDBackendModule::DIFFUSION);
+        ggml_backend_t vae_backend       = backend_for(SDBackendModule::VAE);
+        std::vector<ggml_backend_t> devices;
+        if (decode_video && latents.dim() == 5 && latents.shape()[2] > 1 &&
+            model_manager != nullptr && diffusion_backend != nullptr && vae_backend != nullptr &&
+            ggml_backend_is_meta(diffusion_backend) && !ggml_backend_is_meta(vae_backend)) {
+            for (size_t i = 0; i < ggml_backend_meta_n_backends(diffusion_backend); ++i) {
+                ggml_backend_t backend = ggml_backend_meta_simple_backend(diffusion_backend, i);
+                if (ggml_backend_get_device(backend) != ggml_backend_get_device(vae_backend)) {
+                    devices.push_back(backend);
+                }
+            }
+        }
+        auto loader = devices.empty() ? nullptr : std::make_shared<ModelLoader>(model_manager->loader());
+        h3_vae->set_decode_devices(std::move(devices), std::move(loader));
+    }
+
     const bool prefer_temporal_tiling = decode_video && latents.dim() == 5 && latents.shape()[2] > 1 &&
                                         first_stage_model->can_temporal_tile_decode();
     for (;;) {

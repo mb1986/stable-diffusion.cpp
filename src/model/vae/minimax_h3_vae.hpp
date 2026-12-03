@@ -3,9 +3,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -630,6 +634,23 @@ namespace MiniMaxH3VAE {
     };
 
     struct MiniMaxH3VideoVAERunner : public VAE {
+        // Other devices that video decode may spread its independent temporal chunks over, each with a helper
+        // decoder holding its own copy of the weights read from decode_loader.
+        std::vector<ggml_backend_t> decode_devices;
+        std::shared_ptr<ModelLoader> decode_loader;
+
+        struct DecodeHelper {
+            std::unique_ptr<MiniMaxH3VideoVAERunner> runner;
+            ggml_backend_buffer_t weights = nullptr;
+
+            ~DecodeHelper() {
+                runner.reset();
+                if (weights != nullptr) {
+                    ggml_backend_buffer_free(weights);
+                }
+            }
+        };
+
         MiniMaxH3VAEConfig config;
         MiniMaxH3VideoVAE model;
         sd::Tensor<float> pixel_mean;
@@ -858,6 +879,55 @@ namespace MiniMaxH3VAE {
                                                       });
         }
 
+        void set_decode_devices(std::vector<ggml_backend_t> backends, std::shared_ptr<ModelLoader> loader) {
+            decode_devices = std::move(backends);
+            decode_loader  = std::move(loader);
+        }
+
+        // Sets helper up as a decoder on backend with this decoder's settings. Called before decoding starts, as
+        // decoding updates the settings it copies.
+        void make_decode_helper(DecodeHelper& helper, ggml_backend_t backend) {
+            helper.runner = std::make_unique<MiniMaxH3VideoVAERunner>(backend, decode_loader->get_tensor_storage_map(), weight_prefix);
+            helper.runner->set_flash_attention_enabled(flash_attn_enabled);
+            helper.runner->set_sage_attention_enabled(sage_attn_enabled);
+            helper.runner->set_scale_overrides(linear_scale, attn_scale);
+            helper.runner->set_circular_axes(circular_x_enabled, circular_y_enabled);
+            helper.runner->set_conv2d_direct_enabled(conv2d_direct_enabled);
+            helper.runner->set_conv3d_direct_enabled(conv3d_direct_enabled);
+        }
+
+        // Gives helper its own copy of this decoder's weights on backend.
+        bool load_decode_helper(DecodeHelper& helper, ggml_backend_t backend) {
+            ModelLoader& loader = *decode_loader;
+            std::map<std::string, ggml_tensor*> tensors;
+            helper.runner->get_param_tensors(tensors);
+            helper.weights = ggml_backend_alloc_ctx_tensors(helper.runner->params_ctx, backend);
+            if (helper.weights == nullptr) {
+                LOG_WARN("not enough memory for a MiniMax-H3 VAE decode helper on %s", ggml_backend_name(backend));
+                return false;
+            }
+            std::set<std::string> names;
+            for (const auto& entry : tensors) {
+                names.insert(entry.first);
+            }
+            bool loaded = loader.load_tensors(
+                [&](const TensorStorage& tensor_storage, ggml_tensor** dst_tensor) {
+                    auto it = tensors.find(tensor_storage.name);
+                    if (it != tensors.end()) {
+                        *dst_tensor = it->second;
+                    }
+                    return true;
+                },
+                false,
+                &names,
+                false);
+            if (!loaded) {
+                LOG_WARN("failed to load MiniMax-H3 VAE decode helper weights on %s", ggml_backend_name(backend));
+                return false;
+            }
+            return true;
+        }
+
         sd::Tensor<float> decode(int n_threads,
                                  const sd::Tensor<float>& x,
                                  sd_tiling_params_t tiling_params,
@@ -930,17 +1000,76 @@ namespace MiniMaxH3VAE {
                 input.shape()[2],
                 {static_cast<int>(tokens_per_chunk + token_overlap), static_cast<int>(token_overlap)});
             GGML_ASSERT(plan.tiles.size() == static_cast<size_t>(num_chunks));
-            auto result = process_vae_temporal_tiles(input, plan, [&](const sd::Tensor<float>& chunk, const VAETemporalTile& tile) {
-                // keep the runner alive across chunks; ending it here would
-                // evict and reload the decoder weights every chunk
-                auto decoded = VAE::decode(n_threads,
-                                           chunk,
-                                           tiling,
-                                           true,
-                                           circular_x,
-                                           circular_y,
-                                           silent,
-                                           false);
+
+            // keep each runner alive across chunks; ending it per chunk would
+            // evict and reload the decoder weights every chunk
+            auto decode_chunk = [&](MiniMaxH3VideoVAERunner* runner, const sd::Tensor<float>& chunk, bool quiet) {
+                return runner->VAE::decode(n_threads, chunk, tiling, true, circular_x, circular_y, quiet, false);
+            };
+            // Chunks are decoded independently and only blended afterwards, so with decode devices they are decoded
+            // up front, every decoder taking the next chunk when free. A helper joins once its weights are loaded if
+            // its device still has room to decode. A chunk that fails stays empty and is decoded here in order.
+            std::vector<sd::Tensor<float>> predecoded;
+            if (!decode_devices.empty() && decode_loader != nullptr && weight_adapter == nullptr &&
+                plan.tiles.size() > 1) {
+                constexpr size_t helper_free_bytes = 4ull << 30;
+                predecoded.resize(plan.tiles.size());
+                std::atomic<size_t> next_tile{0};
+                auto work = [&](MiniMaxH3VideoVAERunner* worker) {
+                    for (size_t i = next_tile++; i < plan.tiles.size(); i = next_tile++) {
+                        try {
+                            predecoded[i] = decode_chunk(worker, sd::ops::slice(input, 2, plan.tiles[i].start, plan.tiles[i].end), true);
+                        } catch (...) {
+                            LOG_WARN("MiniMax-H3 VAE chunk %zu failed on %s", i, ggml_backend_name(worker->runtime_backend));
+                        }
+                        if (predecoded[i].empty()) {
+                            return;
+                        }
+                    }
+                };
+                std::vector<DecodeHelper> helpers(std::min(decode_devices.size(), plan.tiles.size() - 1));
+                for (size_t h = 0; h < helpers.size(); ++h) {
+                    make_decode_helper(helpers[h], decode_devices[h]);
+                }
+                std::mutex load_mutex;
+                auto help = [&](size_t h) {
+                    ggml_backend_t backend = decode_devices[h];
+                    try {
+                        {
+                            std::lock_guard<std::mutex> lock(load_mutex);
+                            if (!load_decode_helper(helpers[h], backend)) {
+                                return;
+                            }
+                        }
+                        size_t free_bytes  = 0;
+                        size_t total_bytes = 0;
+                        ggml_backend_dev_memory(ggml_backend_get_device(backend), &free_bytes, &total_bytes);
+                        if (free_bytes < helper_free_bytes) {
+                            LOG_WARN("MiniMax-H3 VAE decode helper on %s skipped: %.0f MB free",
+                                     ggml_backend_name(backend), free_bytes / (1024.0 * 1024.0));
+                            return;
+                        }
+                        work(helpers[h].runner.get());
+                    } catch (...) {
+                        LOG_WARN("MiniMax-H3 VAE decode helper on %s failed", ggml_backend_name(backend));
+                    }
+                };
+                std::vector<std::thread> threads;
+                for (size_t h = 0; h < helpers.size(); ++h) {
+                    threads.emplace_back(help, h);
+                }
+                work(this);
+                for (auto& thread : threads) {
+                    thread.join();
+                }
+            }
+
+            size_t tile_index = 0;
+            auto result       = process_vae_temporal_tiles(input, plan, [&](const sd::Tensor<float>& chunk, const VAETemporalTile& tile) {
+                auto decoded = tile_index < predecoded.size() && !predecoded[tile_index].empty()
+                                   ? std::move(predecoded[tile_index])
+                                   : decode_chunk(this, chunk, silent);
+                ++tile_index;
                 if (decoded.empty()) {
                     return sd::Tensor<float>();
                 }

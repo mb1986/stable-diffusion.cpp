@@ -88,7 +88,8 @@ namespace sd {
         }
         auto manager = residency_manager_.lock();
         if (manager == nullptr) {
-            return segment_params_[segment_index].empty();
+            // Without a residency manager the runner owns its weights.
+            return true;
         }
         std::vector<ggml_tensor*> protected_params = segment_params_[segment_index];
         protected_params.insert(protected_params.end(), queued_params_.begin(), queued_params_.end());
@@ -109,7 +110,8 @@ namespace sd {
         }
         auto manager = residency_manager_.lock();
         if (manager == nullptr) {
-            return segment_params_[segment_index].empty();
+            // Without a residency manager the runner owns its weights.
+            return true;
         }
         if (!manager->prepare_params(segment_params_[segment_index])) {
             return false;
