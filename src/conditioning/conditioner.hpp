@@ -3201,9 +3201,10 @@ struct LLMEmbedder : public Conditioner {
                 }
             }
             max_length += 4096;
-            prompt_attn_range.first = static_cast<int>(prompt.size());
+            // Taken literally, without (weight) and [weight] syntax: MOSS layout prompts are JSON, whose arrays
+            // use square brackets.
             prompt += conditioner_params.text;
-            prompt_attn_range.second = static_cast<int>(prompt.size());
+            prompt_attn_range = {0, 0};
             prompt += "<|im_end|>\n<|im_start|>assistant\n<think>\n";
         } else if (sd_version_is_flux3(version)) {
             prompt_template_encode_start_idx = 0;
