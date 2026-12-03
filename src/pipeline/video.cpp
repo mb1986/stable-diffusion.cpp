@@ -1475,6 +1475,9 @@ namespace sd::pipeline {
         if (sd->first_stage_model) {
             sd->first_stage_model->runner_end();
         }
+        if (sd->audio_vae_model) {
+            sd->audio_vae_model->runner_end();
+        }
 
         auto model_manager = sd->model_manager;
         struct UpsamplerScope {
