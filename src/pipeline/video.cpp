@@ -1883,11 +1883,6 @@ namespace sd::pipeline {
                     LOG_ERROR("MiniMax-H3 hires requires an interpolating latent upscaler (e.g. \"Latent\" or \"Latent (bicubic)\") or a MODEL upscaler checkpoint");
                     return false;
                 }
-                if (sd_vid_gen_params->init_image.data != nullptr ||
-                    sd_vid_gen_params->end_image.data != nullptr) {
-                    LOG_ERROR("MiniMax-H3 hires does not support --init-img/--end-img keyframes yet; use T2VA or Ref2VA");
-                    return false;
-                }
                 if (request.hires.target_width <= 0 || request.hires.target_height <= 0) {
                     LOG_ERROR("MiniMax-H3 hires requires a positive hires target size");
                     return false;
@@ -2108,6 +2103,7 @@ namespace sd::pipeline {
             }
             sd::Tensor<float> hires_denoise_mask;
             sd::Tensor<float> hires_video_positions;
+            ImageGenerationEmbeds hires_embeds = embeds;
             if (sd->get_cancel_flag() == SD_CANCEL_ALL) {
                 LOG_ERROR("cancelling generation before latent upscale refine");
                 return false;
@@ -2122,7 +2118,23 @@ namespace sd::pipeline {
                                                       &hires_video_positions)) {
                 return false;
             }
-            // H3 keyframe conditioning must be re-encoded at the hires resolution.
+            // H3 keyframes and references are VAE latents sized to the canvas, so encode them again at the refine size.
+            // The prompt embedding is reused as it is.
+            if (sd_version_is_minimax_h3(sd->version) &&
+                (!latents.ref_latents.empty() || !latents.reference_audio_latents.empty())) {
+                auto hires_latents = prepare_video_generation_latents(sd, sd_vid_gen_params, &hires_request, ref_image_params);
+                if (!hires_latents.has_value()) {
+                    return false;
+                }
+                for (SDCondition* condition : {&hires_embeds.cond, &hires_embeds.uncond}) {
+                    if (condition->empty()) {
+                        continue;
+                    }
+                    condition->c_ref_images       = hires_latents->ref_latents;
+                    condition->c_ref_audios       = hires_latents->reference_audio_latents;
+                    condition->c_reference_blocks = hires_latents->minimax_reference_blocks;
+                }
+            }
             if (sd_version_is_minimax_h3(sd->version) &&
                 !latents.denoise_mask.empty() &&
                 (latents.denoise_mask.shape()[0] != x_t.shape()[0] ||
@@ -2162,9 +2174,9 @@ namespace sd::pipeline {
                                         true,
                                         x_t,
                                         std::move(noise),
-                                        embeds.cond,
-                                        hires_request.use_uncond ? embeds.uncond : SDCondition(),
-                                        embeds.img_uncond,
+                                        hires_embeds.cond,
+                                        hires_request.use_uncond ? hires_embeds.uncond : SDCondition(),
+                                        hires_embeds.img_uncond,
                                         sd::Tensor<float>(),
                                         0.f,
                                         request.guidance,
