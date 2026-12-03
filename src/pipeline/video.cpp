@@ -1853,7 +1853,8 @@ namespace sd::pipeline {
         sd_vid_gen_params_t processed_params = *sd_vid_gen_params;
         if (!preprocessing.prepare_inputs(processed_params, request.width, request.height))
             return false;
-        sd_vid_gen_params = &processed_params;
+        const sd_vid_gen_params_t* source_params = sd_vid_gen_params;
+        sd_vid_gen_params                        = &processed_params;
         if (fps_out != nullptr) {
             *fps_out = request.fps;
         }
@@ -2125,7 +2126,11 @@ namespace sd::pipeline {
             // The prompt embedding is reused as it is.
             if (sd_version_is_minimax_h3(sd->version) &&
                 (!latents.ref_latents.empty() || !latents.reference_audio_latents.empty())) {
-                auto hires_latents = prepare_video_generation_latents(sd, sd_vid_gen_params, &hires_request, ref_image_params);
+                sd::ImagePreprocessor hires_preprocessing(source_params->image_preprocess.rules);
+                sd_vid_gen_params_t hires_params = *source_params;
+                if (!hires_preprocessing.prepare_inputs(hires_params, hires_request.width, hires_request.height))
+                    return false;
+                auto hires_latents = prepare_video_generation_latents(sd, &hires_params, &hires_request, ref_image_params);
                 if (!hires_latents.has_value()) {
                     return false;
                 }

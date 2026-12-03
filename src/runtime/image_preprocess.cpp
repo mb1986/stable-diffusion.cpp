@@ -407,7 +407,9 @@ namespace sd {
             return apply_transform(tensor, options, init_transform_, "mask[0]", ops::InterpolateMode::NearestExact);
         }
         auto result = apply_geometry(tensor, target, index, width, height, width > 0 ? ImageResizeMode::CropResize : ImageResizeMode::None,
-                                     target == ImageTarget::Mask ? ops::InterpolateMode::NearestExact : ops::InterpolateMode::Nearest,
+                                     target == ImageTarget::Mask                                  ? ops::InterpolateMode::NearestExact
+                                     : target == ImageTarget::Init || target == ImageTarget::End ? ops::InterpolateMode::Lanczos
+                                                                                                  : ops::InterpolateMode::Nearest,
                                      target == ImageTarget::Init ? &init_transform_ : nullptr);
         if (target == ImageTarget::Init)
             has_init_transform_ = !result.empty();
