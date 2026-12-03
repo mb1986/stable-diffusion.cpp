@@ -741,21 +741,36 @@ std::string convert_diffusers_dit_to_original_flux(std::string name) {
     return name;
 }
 
+// Also full diffusers checkpoints. norm_out is left alone: diffusers swaps its shift and scale halves, which a
+// renamed LoRA cannot undo.
 static std::string convert_diffusers_dit_to_original_flux3(std::string name) {
     static const std::vector<std::pair<std::string, std::string>> prefix_map = {
         {"single_transformer_blocks.", "single_blocks."},
         {"mode_blocks.", "content_mode_blocks."},
+        {"x_embedders.", "emb_in."},
+        {"context_embedder.", "txt_in."},
+        {"timestep_embedder.linear_1.", "time_in.in_layer."},
+        {"timestep_embedder.linear_2.", "time_in.out_layer."},
+        {"target_timestep_embedder.linear_1.", "ref_time_in.in_layer."},
+        {"target_timestep_embedder.linear_2.", "ref_time_in.out_layer."},
+        {"proj_out.", "final_layer.image.linear."},
     };
     static const std::vector<std::pair<std::string, std::string>> name_map = {
         {".attn.to_q.", ".q_proj."},
         {".attn.to_k.", ".k_proj."},
         {".attn.to_v.", ".v_proj."},
         {".attn.to_out.0.", ".attn_out."},
+        {".attn.norm_q.weight", ".norm.query_norm.scale"},
+        {".attn.norm_k.weight", ".norm.key_norm.scale"},
         {".ff.linear_in.", ".mlp_in."},
         {".ff.linear_out.", ".mlp_out."},
     };
     replace_with_prefix_map(name, prefix_map);
     replace_with_name_map(name, name_map);
+    if (name.find("_stream_modulations.") != std::string::npos) {
+        static const std::vector<std::pair<std::string, std::string>> modulation_map = {{".linear.", ".lin."}};
+        replace_with_name_map(name, modulation_map);
+    }
     return name;
 }
 
