@@ -183,6 +183,11 @@ namespace ZImage {
                 q_proj->set_precision_flags(GGML_PRECISION_F32_ROCM);
                 k_proj->set_precision_flags(GGML_PRECISION_F32_ROCM);
                 v_proj->set_precision_flags(GGML_PRECISION_F32_ROCM);
+                if (sd_backend_is(ctx->backend, "CUDA")) {
+                    q_proj->set_scale(1.f / 16.f);
+                    k_proj->set_scale(1.f / 16.f);
+                    v_proj->set_scale(1.f / 16.f);
+                }
 
                 auto q = ggml_reshape_4d(ctx->ggml_ctx, q_proj->forward(ctx, x), head_dim, num_heads, n_token, N);
                 auto k = ggml_reshape_4d(ctx->ggml_ctx, k_proj->forward(ctx, x), head_dim, num_kv_heads, n_token, N);
@@ -201,6 +206,9 @@ namespace ZImage {
 
             out_proj->set_precision_flags(GGML_PRECISION_F32_ROCM);
             qkv_proj->set_precision_flags(GGML_PRECISION_F32_ROCM);
+            if (sd_backend_is(ctx->backend, "CUDA")) {
+                qkv_proj->set_scale(1.f / 16.f);
+            }
 
             auto qkv = qkv_proj->forward(ctx, x);                                                                            // [N, n_token, (num_heads + num_kv_heads*2)*head_dim]
             qkv      = ggml_reshape_4d(ctx->ggml_ctx, qkv, head_dim, num_heads + num_kv_heads * 2, qkv->ne[1], qkv->ne[2]);  // [N, n_token, num_heads + num_kv_heads*2, head_dim]
