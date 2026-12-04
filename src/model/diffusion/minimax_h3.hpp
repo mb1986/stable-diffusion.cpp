@@ -259,6 +259,16 @@ namespace MiniMaxH3 {
         }
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+            if (sd_backend_is(ctx->backend, "CUDA")) {
+                for (const std::string name : {"fc1", "fc2"}) {
+                    if (auto low_rank = std::dynamic_pointer_cast<LowRankLinear>(blocks[name])) {
+                        low_rank->part("down")->set_force_prec_f32(false);
+                        low_rank->part("up")->set_force_prec_f32(false);
+                    } else {
+                        std::dynamic_pointer_cast<Linear>(blocks[name])->set_force_prec_f32(false);
+                    }
+                }
+            }
             auto fc1           = std::dynamic_pointer_cast<UnaryBlock>(blocks["fc1"]);
             auto fc2           = std::dynamic_pointer_cast<UnaryBlock>(blocks["fc2"]);
             auto forward_chunk = [&](ggml_tensor* input) {
