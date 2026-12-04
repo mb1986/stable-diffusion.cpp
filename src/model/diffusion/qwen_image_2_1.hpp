@@ -200,7 +200,9 @@ namespace Qwen {
                     auto part = ggml_ext_slice(ctx, tensor, axis, 0, cache.prefix_length);
                     // Pack the contiguous data into wider rows so quantization blocks
                     // can exceed head_dim without padding or changing element order.
-                    part      = ggml_reshape_2d(ctx->ggml_ctx, part, x->ne[0], cache.prefix_length);
+                    if (!ggml_backend_is_meta(ctx->backend)) {
+                        part = ggml_reshape_2d(ctx->ggml_ctx, part, x->ne[0], cache.prefix_length);
+                    }
                     auto copy = ggml_cast(ctx->ggml_ctx, part, cache.type);
                     // Keep the copy in this layer's segment so graph cuts do not
                     // retain or recompute the full-sequence K/V in the final segment.
@@ -428,8 +430,9 @@ namespace Qwen {
                     }
                 }
             }
-            if (backend != nullptr && ggml_backend_is_meta(backend) && prefix_cache_enabled) {
-                LOG_INFO("qwen_image_2_1: prefix cache disabled with tensor split");
+            if (backend != nullptr && ggml_backend_is_meta(backend) && prefix_cache_enabled &&
+                prefix_cache_type != GGML_TYPE_COUNT && ggml_is_quantized(prefix_cache_type)) {
+                LOG_INFO("qwen_image_2_1: quantized prefix cache disabled with tensor split");
                 prefix_cache_enabled = false;
             }
             model.init(params_ctx, weights, prefix);
@@ -447,8 +450,8 @@ namespace Qwen {
                 auto k          = get_cache_tensor_by_name(name + ".k");
                 auto v          = get_cache_tensor_by_name(name + ".v");
                 if (k == nullptr || v == nullptr || k->type != cache.type || v->type != cache.type ||
-                    k->ne[0] != config.hidden_size || k->ne[1] != cache.prefix_length || k->ne[2] != 1 || k->ne[3] != 1 ||
-                    v->ne[0] != config.hidden_size || v->ne[1] != cache.prefix_length || v->ne[2] != 1 || v->ne[3] != 1) {
+                    ggml_nelements(k) != config.hidden_size * cache.prefix_length || k->ne[3] != 1 ||
+                    ggml_nelements(v) != config.hidden_size * cache.prefix_length || v->ne[3] != 1) {
                     return false;
                 }
             }

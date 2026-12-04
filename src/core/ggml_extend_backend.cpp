@@ -1124,6 +1124,8 @@ static const std::vector<SDTensorSplitRule>& sd_tensor_split_rules() {
         // the qkv they come from.
         {std::regex(R"(^moss_image\.ref_kv\.[0-9a-f]+\.\d+\.k$)"), 2, 2, 1},
         {std::regex(R"(^moss_image\.ref_kv\.[0-9a-f]+\.\d+\.v$)"), 1, 2, 1},
+        {std::regex(R"(^qwen_image_2_1\.prefix\..*\.\d+\.k$)"), 2, 2, 1},
+        {std::regex(R"(^qwen_image_2_1\.prefix\..*\.\d+\.v$)"), 1, 2, 1},
         // Z-Image: 30 heads of 128 with their own key/value heads, two heads per unit; qkv fuses query, key and
         // value, w1 and w3 are the gate and up halves of the SwiGLU. The noise and context refiner blocks stay
         // mirrored.
