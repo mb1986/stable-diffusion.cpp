@@ -1149,6 +1149,11 @@ static const std::vector<SDTensorSplitRule>& sd_tensor_split_rules() {
         {std::regex(R"(diffusion_model\.blocks\.\d+\.attn\.wo\.weight\.lora_down$)"), 0, 512, 1},
         {std::regex(R"(diffusion_model\.blocks\.\d+\.mlp\.(gate|up)\.weight\.lora_up$)"), 1, 256, 1},
         {std::regex(R"(diffusion_model\.blocks\.\d+\.mlp\.down\.weight\.lora_down$)"), 0, 256, 1},
+        {std::regex(R"(diffusion_model\.layers\.\d+\.attention\.qkv\.weight\.lora_up$)"), 1, 256, 3},
+        {std::regex(R"(diffusion_model\.layers\.\d+\.attention\.to_(q|k|v)\.weight\.lora_up$)"), 1, 256, 1},
+        {std::regex(R"(diffusion_model\.layers\.\d+\.feed_forward\.w13\.weight\.lora_up$)"), 1, 256, 2},
+        {std::regex(R"(diffusion_model\.layers\.\d+\.feed_forward\.w(1|3)\.weight\.lora_up$)"), 1, 256, 1},
+        {std::regex(R"(diffusion_model\.layers\.\d+\.(attention\.out|attention\.to_out\.0|feed_forward\.w2)\.weight\.lora_down$)"), 0, 256, 1},
     };
     return rules;
 }
